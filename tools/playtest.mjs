@@ -200,6 +200,7 @@ try {
       await page.browserContext().close();
     }
   }
+  if (!ONLY_SHOTS) {
   console.log("strain abilities (hummingbird, sunflower, garlic, lavender)");
   {
     const med = (a) => { const b = a.slice().sort((x, y) => x - y); return b.length ? b[Math.floor(b.length / 2)] : null; };
@@ -326,10 +327,69 @@ try {
     }
   }
 
+  console.log("bottom-bar descriptions");
+  {
+    for (const [w, h, tag] of [[390, 844, "portrait"], [844, 390, "landscape"]]) {
+      const { page, errs } = await open(w, h);
+      await newGame(page, "sativa");
+      check(tag + ": no description before a tap", !(await has(page, "info-panel")));
+      await tap(page, "seed-sativaCrop");
+      const seedTxt = await page.$eval('[data-testid="info-panel"]', (el) => el.textContent || "").catch(() => "");
+      check(tag + ": tapping a seed shows its description", /Sunflower/.test(seedTxt) && /reach 110/.test(seedTxt), seedTxt.slice(0, 120));
+      await tap(page, "start-waves");
+      await tap(page, "shop-hummingbird");
+      const txt = await page.$eval('[data-testid="info-panel"]', (el) => el.textContent || "").catch(() => "");
+      check(tag + ": tapping a strain tower shows name, use and stats", /Hummingbird Feeder/.test(txt) && /\$320/.test(txt) && /hits flyers/.test(txt) && /range 150/.test(txt), txt.slice(0, 160));
+      check(tag + ": tap selects the tower for placing (drag still places)", (await api(page, "window.__CJCD.get().placing")) === "hummingbird");
+      await tap(page, "shop-sticky");
+      const t2 = await page.$eval('[data-testid="info-panel"]', (el) => el.textContent || "").catch(() => "");
+      check(tag + ": switching items updates the description", /Sticky Trap/.test(t2) && /on the path/.test(t2), t2.slice(0, 120));
+      // tap-away (the HUD) closes it but keeps the tower selected
+      const hudEl = await page.$('[data-testid="cash"]');
+      if (hudEl) await hudEl.click();
+      await sleep(150);
+      check(tag + ": tap-away dismisses the description", !(await has(page, "info-panel")));
+      // placing by dragging on the field still works and the panel stays closed
+      await tap(page, "shop-ladybug");
+      check(tag + ": description back on re-select", await has(page, "info-panel"));
+      const box = await (await page.$('[data-testid="field"]')).boundingBox();
+      const view = await page.evaluate(() => { const c = document.querySelector('[data-testid="field"]'); const r = c.getBoundingClientRect(); return { w: r.width, h: r.height }; });
+      const sc = Math.min(view.w / 1000, view.h / 800), ox = (view.w - 1000 * sc) / 2, oy = (view.h - 800 * sc) / 2;
+      const px = box.x + ox + 300 * sc, py = box.y + oy + 330 * sc;
+      await page.mouse.move(px - 20, py - 20); await page.mouse.down(); await page.mouse.move(px, py, { steps: 4 }); await page.mouse.up();
+      await sleep(200);
+      let g = await api(page, "window.__CJCD.get()");
+      check(tag + ": drag on the field still makes a pending placement", !!g.pending && g.pending.kind === "ladybug", JSON.stringify(g.pending));
+      check(tag + ": description gone once placing starts", !(await has(page, "info-panel")));
+      await api(page, "window.__CJCD.confirmPending()");
+      g = await api(page, "window.__CJCD.get()");
+      check(tag + ": confirmed tower placed", g.towers === 1, JSON.stringify(g.towers));
+      // upgrade panel shows stats + what the next tier changes
+      await api(page, "window.__CJCD.cash(5000)");
+      await api(page, "window.__CJCD.selectNear(" + 300 + "," + 330 + ")");
+      await sleep(150);
+      check(tag + ": upgrade panel shows current stats and next-tier changes", (await has(page, "upgrade-stats")) && (await has(page, "upg-delta-0")));
+      check(tag + ": no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+  }
+  }
+
   if (SHOTS) {
     console.log("shots");
     await midwaveShot(390, 844, "portrait");
     await midwaveShot(844, 390, "landscape");
+    {
+      const { page } = await open(390, 844);
+      await newGame(page, "indica");
+      await tap(page, "start-waves");
+      await api(page, "window.__CJCD.cash(2000)");
+      await tap(page, "shop-garlic");
+      await sleep(400);
+      await page.screenshot({ path: SHOTS + "-popover.png" });
+      console.log("  shot " + SHOTS + "-popover.png");
+      await page.browserContext().close();
+    }
   }
 } finally {
   await browser.close();

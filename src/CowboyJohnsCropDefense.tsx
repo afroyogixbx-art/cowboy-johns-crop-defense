@@ -3920,6 +3920,73 @@ function worldFromEvent(el: HTMLCanvasElement, ev: { clientX: number; clientY: n
   return { x, y };
 }
 
+/* ---------- shop / seed descriptions ---------- */
+const GOOD_VS: Record<TowerId, string> = {
+  ladybug: "Best on mites, aphids and inchworms early on.",
+  neem: "Good on packs — the oil cone slows everything it coats.",
+  sticky: "Sits on the path at a bend to slow a line of pests; sees mildew.",
+  scarecrow: "Picks off single tough pests from long range.",
+  mantis: "Hard melee hits on anything that walks past close by.",
+  predatory: "Wears down tanky pests with damage over time.",
+  uv: "The answer to mildew: reveals and burns hidden pests, hits flyers.",
+  duster: "Blankets crowds along the path from the air, flyers too.",
+  hummingbird: "Fast, long-reaching jabs that are great against flyers.",
+  garlic: "Smoke slows and stings every pest in a circle around it.",
+};
+function fmtS(n: number): string { return (Math.round(n * 100) / 100).toString(); }
+/** One plain line of key numbers for a tower at a given tier. */
+function towerStatLine(kind: TowerId, a = 0, b = 0, withCost = true): string {
+  const d = TDEF[kind], st = statsFor(kind, a, b);
+  const parts: string[] = [];
+  if (withCost) parts.push("$" + d.cost);
+  if (kind === "duster") parts.push("plane every " + fmtS(st.planeCd) + "s", st.planeN + " drops × " + st.planeDmg + " dmg");
+  else if (kind === "sticky") parts.push("on the path", st.permanent ? "never wears out" : st.charges + " catches", st.dmg > 1 ? st.dmg + " dmg" : "");
+  else {
+    parts.push("range " + st.range, "every " + fmtS(st.rof) + "s", st.dmg + " dmg");
+    if (st.targets > 1) parts.push("up to " + st.targets + " targets");
+  }
+  if (st.dot > 0) parts.push("+" + st.dot + "/s for " + fmtS(st.dotT) + "s");
+  if (st.slow > 0) parts.push("slows " + Math.round(st.slow * 100) + "%");
+  if (st.stun > 0) parts.push("stuns");
+  if (st.pierce > 0) parts.push("pierces armor");
+  parts.push(st.air ? "hits flyers" : "can't hit flyers");
+  if (st.camo) parts.push("sees mildew");
+  return parts.filter(Boolean).join(" · ");
+}
+/** What changes with the next tier on a path, in plain words. */
+function upgradeDeltaLine(kind: TowerId, a: number, b: number, path: 0 | 1): string {
+  const s0 = statsFor(kind, a, b), s1 = statsFor(kind, path === 0 ? a + 1 : a, path === 1 ? b + 1 : b);
+  const out: string[] = [];
+  if (s1.range !== s0.range) out.push("range " + s0.range + "→" + s1.range);
+  if (s1.rof !== s0.rof && kind !== "sticky") out.push("every " + fmtS(s0.rof) + "s→" + fmtS(s1.rof) + "s");
+  if (s1.dmg !== s0.dmg) out.push("dmg " + s0.dmg + "→" + s1.dmg);
+  if (s1.planeDmg !== s0.planeDmg) out.push("drop dmg " + s0.planeDmg + "→" + s1.planeDmg);
+  if (s1.planeN !== s0.planeN) out.push("drops " + s0.planeN + "→" + s1.planeN);
+  if (s1.targets !== s0.targets) out.push("targets " + s0.targets + "→" + s1.targets);
+  if (s1.dot !== s0.dot) out.push("poison " + s0.dot + "→" + s1.dot + "/s");
+  if (s1.slow !== s0.slow) out.push("slow " + Math.round(s0.slow * 100) + "→" + Math.round(s1.slow * 100) + "%");
+  if (s1.stun > s0.stun) out.push("stun " + fmtS(s1.stun) + "s");
+  if (s1.pierce > s0.pierce) out.push("armor pierce " + s1.pierce);
+  if (s1.charges !== s0.charges && kind === "sticky") out.push(s1.permanent ? "never wears out" : "catches " + s0.charges + "→" + s1.charges);
+  if (s1.air && !s0.air) out.push("now hits flyers");
+  if (s1.camo && !s0.camo) out.push("now sees mildew");
+  return out.join(" · ");
+}
+/** Title + two short lines for the bottom-bar description popover. */
+function itemInfo(key: string): { title: string; line1: string; line2: string } | null {
+  const [kind, id] = key.split(":");
+  if (kind === "tower" && TIDS.indexOf(id as TowerId) >= 0) {
+    const d = TDEF[id as TowerId];
+    return { title: d.name + (d.strain ? " · " + STRAINS[d.strain].name + " only" : ""), line1: d.role + " " + GOOD_VS[d.id], line2: towerStatLine(d.id) };
+  }
+  if (kind === "crop" && CIDS.indexOf(id as CropId) >= 0) {
+    const c = CROPS[id as CropId];
+    const line2 = c.r > 0 ? "Planted before wave 1 · reach " + c.r + (c.id === "indicaCrop" ? " · ground pests only" : " · affects towers inside the ring") : "Planted before wave 1 · works from anywhere on the farm";
+    return { title: c.name + (c.strain ? " · " + STRAINS[c.strain].name + " only" : ""), line1: c.desc, line2 };
+  }
+  return null;
+}
+
 /* ---------- React app ---------- */
 function CropIcon({ kind }: { kind: CropId }): JSX.Element {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -4013,6 +4080,18 @@ export default function CowboyJohnsCropDefense() {
   const sim = useRef<Sim | null>(null);
   const view = useRef({ scale: 1, ox: 0, oy: 0 });
   const [hud, setHud] = useState<Hud>(() => ({ ...INIT_HUD, hasSave: !!loadSaved(), hd: SETTINGS.hd }));
+  /** Bottom-bar description popover: "tower:<id>" or "crop:<id>". Hidden on tap-away and once the item is placed. */
+  const [info, setInfo] = useState<string | null>(null);
+  useEffect(() => {
+    if (!info) return;
+    const away = (ev: PointerEvent): void => {
+      const el = ev.target as Element | null;
+      if (el && el.closest && el.closest("[data-keepinfo]")) return;
+      setInfo(null);
+    };
+    document.addEventListener("pointerdown", away, true);
+    return () => document.removeEventListener("pointerdown", away, true);
+  }, [info]);
   const [vp, setVp] = useState({ w: typeof window !== "undefined" ? window.innerWidth : 390, h: typeof window !== "undefined" ? window.innerHeight : 844 });
   const [paste, setPaste] = useState("");
   const hudRef = useRef(hud);
@@ -4510,11 +4589,13 @@ export default function CowboyJohnsCropDefense() {
     const afford = isFree || hud.cash >= d.cost;
     const on = hud.placing === d.id || hud.pendingPlace?.kind === d.id;
     return (
-      <button type="button" key={d.id} data-testid={`shop-${d.id}`} onClick={() => {
+      <button type="button" key={d.id} data-testid={`shop-${d.id}`} data-keepinfo="1" aria-describedby={info === "tower:" + d.id ? "cjcd-info" : undefined} onClick={() => {
         const s = sim.current; if (!s || s.screen !== "play") return;
         if (s.pendingPlace) cancelPendingPlace(s);
         s.placingCrop = null;
-        s.placing = s.placing === d.id ? null : d.id; s.selected = null; bump();
+        s.placing = s.placing === d.id ? null : d.id; s.selected = null;
+        setInfo(s.placing ? "tower:" + d.id : null);
+        bump();
       }} style={{
         width: land ? "100%" : 76, minWidth: 70, flex: land ? "0 0 auto" : "0 0 76px",
         borderRadius: 12, border: `2px solid ${on ? t.border.focus : t.border.default}`,
@@ -4553,6 +4634,7 @@ export default function CowboyJohnsCropDefense() {
         {btn(`Target: ${sel.tgt}`, () => { sel.tgt = TARGETS[(TARGETS.indexOf(sel.tgt) + 1) % TARGETS.length]; bump(); }, { small: true, test: "targeting" })}
         {btn(`Sell $${refundOf(sel)}`, () => { sellTower(sim.current as Sim, sel); bump(); }, { tone: "danger", small: true, test: "sell" })}
       </div>
+      <div data-testid="upgrade-stats" style={{ fontSize: 11, color: t.text.tertiary, marginBottom: 6, lineHeight: 1.3 }}>{towerStatLine(sel.kind, sel.a, sel.b, false)}</div>
       {sel.kind === "sticky" && <div style={{ fontSize: 12, color: t.text.secondary, marginBottom: 6 }}>{statsFor(sel.kind, sel.a, sel.b).permanent ? "Endless sap — this trap stays." : `Charges left: ${sel.charges}`}</div>}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
         {([0, 1] as const).map((path) => {
@@ -4566,7 +4648,8 @@ export default function CowboyJohnsCropDefense() {
               {next && !locked ? (
                 <>
                   <div style={{ fontSize: 13, fontWeight: 700 }}>{next.name}</div>
-                  <div style={{ fontSize: 11, color: t.text.secondary, margin: "4px 0 6px" }}>{next.desc}</div>
+                  <div style={{ fontSize: 11, color: t.text.secondary, margin: "4px 0 2px" }}>{next.desc}</div>
+                  {upgradeDeltaLine(sel.kind, sel.a, sel.b, path) ? <div data-testid={`upg-delta-${path}`} style={{ fontSize: 10.5, color: t.text.tertiary, margin: "0 0 6px", lineHeight: 1.3 }}>{upgradeDeltaLine(sel.kind, sel.a, sel.b, path)}</div> : <div style={{ height: 4 }} />}
                   {btn(`Upgrade $${next.cost}`, () => { if (sim.current) upgradeTower(sim.current, sel, path); bump(); }, { tone: hud.cash >= next.cost ? "pri" : "ghost", small: true, test: `upg-${path}`, disabled: hud.cash < next.cost })}
                 </>
               ) : (
@@ -4576,6 +4659,22 @@ export default function CowboyJohnsCropDefense() {
           );
         })}
       </div>
+    </div>
+  ) : null;
+
+  const infoKey = info && ((info === "tower:" + hud.placing) || (hud.pendingPlace && info === "tower:" + hud.pendingPlace.kind) || (info === "crop:" + hud.placingCrop)) ? info : null;
+  const infoData = infoKey && playHud && hud.screen === "play" && !hud.cut ? itemInfo(infoKey) : null;
+  const infoBox = infoData ? (
+    <div id="cjcd-info" data-testid="info-panel" data-keepinfo="1" role="note" style={{
+      position: "absolute", left: 8, right: 8, bottom: 8, zIndex: 7, background: "rgba(42,30,18,0.94)", border: `1px solid ${t.border.focus}`,
+      borderRadius: 12, padding: "8px 10px", color: "#f3e6c8", boxShadow: "0 8px 24px rgba(0,0,0,0.45)", pointerEvents: "auto",
+    }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div data-testid="info-title" style={{ fontWeight: 800, fontSize: 14, flex: 1, fontFamily: "Georgia, serif" }}>{infoData.title}</div>
+        <button type="button" data-testid="info-close" aria-label="Close" onClick={() => setInfo(null)} style={{ background: "transparent", border: 0, color: "#c9b48a", fontWeight: 800, fontSize: 16, cursor: "pointer", padding: "0 4px" }}>✕</button>
+      </div>
+      <div data-testid="info-line1" style={{ fontSize: 12, lineHeight: 1.35, marginTop: 2 }}>{infoData.line1}</div>
+      <div data-testid="info-line2" style={{ fontSize: 11, lineHeight: 1.35, marginTop: 3, color: "#d8c49a" }}>{infoData.line2}</div>
     </div>
   ) : null;
 
@@ -4595,11 +4694,13 @@ export default function CowboyJohnsCropDefense() {
           const on = hud.placingCrop === k;
           const full = hud.crops >= MAX_CROPS;
           return (
-            <button type="button" key={k} data-testid={`seed-${k}`} disabled={full} onClick={() => {
+            <button type="button" key={k} data-testid={`seed-${k}`} data-keepinfo="1" disabled={full} onClick={() => {
               const s = sim.current; if (!s || !s.planting) return;
               if (s.pendingPlace) cancelPendingPlace(s);
               s.placing = null; s.selected = null;
-              s.placingCrop = s.placingCrop === k ? null : k; bump();
+              s.placingCrop = s.placingCrop === k ? null : k;
+              setInfo(s.placingCrop ? "crop:" + k : null);
+              bump();
             }} style={{
               flex: "1 1 0", minWidth: 0, display: "flex", gap: 6, alignItems: "center", textAlign: "left",
               borderRadius: 12, border: `2px solid ${on ? t.border.focus : t.border.default}`, background: on ? t.fill.accentSubtle : t.fill.secondary,
@@ -4798,7 +4899,7 @@ export default function CowboyJohnsCropDefense() {
       </div>
       <p>You're hired help on Cowboy John's hemp farm. Pests march the dirt path toward his plant. Place towers beside the path and don't let the crop wilt. Lives are the plant's health — it droops as it takes hits. John stops by with tips, and other hands on the farm have a routine of their own. There's no forced tutorial.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Placing</h3>
-      <p>Pick a tower in the shop, then drag it onto the field. A ghost and range circle follow your pointer or finger — green is a valid spot, red is not. Release to set it down, then Confirm ✓ to plant or Cancel ✗ to put it back. You can drag a pending tower again to nudge it before you confirm. Sticky Traps must sit <b>on</b> the path; everything else sits off it. Tap a placed tower to upgrade or sell.</p>
+      <p>Pick a tower in the shop, then drag it onto the field. A ghost and range circle follow your pointer or finger — green is a valid spot, red is not. Release to set it down, then Confirm ✓ to plant or Cancel ✗ to put it back. You can drag a pending tower again to nudge it before you confirm. Sticky Traps must sit <b>on</b> the path; everything else sits off it. Tap a placed tower to upgrade or sell. Tapping a shop item or seed also shows a short card with what it does, what it is good against and its key numbers; tap anywhere else to close it.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Strain and planting</h3>
       <p>A new farm starts by picking a strain. <b>Sativa</b> unlocks the Hummingbird Feeder (fast, long-reaching, hits flyers) and the Sunflower crop (nearby towers strike 6% faster). <b>Indica</b> unlocks the Garlic Smudge Pot (calming smoke that slows and stings every pest nearby) and the Lavender crop (pests near it crawl 14% slower). Before wave 1 you plant two crops on open ground — Clover Cover pays $10 per cleared wave — then press <b>Start Waves</b>.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Upgrades</h3>
@@ -4891,6 +4992,7 @@ export default function CowboyJohnsCropDefense() {
                 onPointerCancel={() => { const s = sim.current; if (s) s.hover = null; }}
                 onContextMenu={(e) => e.preventDefault()}
               />
+              {infoBox}
               {hud.pendingPlace && !hud.pendingPlace.drag && hud.screen === "play" && !hud.cut && (() => {
                 const v = view.current;
                 const cssW = v.ox * 2 + WW * v.scale;
