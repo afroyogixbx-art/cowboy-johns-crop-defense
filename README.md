@@ -19,6 +19,16 @@ The farm autosaves between waves on this device. Copy a save code from the menu 
 
 Cowboy John is your boss, and other hands around South Field have a routine of their own. Listen between waves — the 40-wave campaign has a story.
 
+## Strain and planting
+
+A new farm opens by picking a strain, then planting two crops before wave 1. Press **Start Waves** when you're ready.
+
+- **Sativa** (speed and reach): unlocks the **Hummingbird Feeder** tower and the **Sunflower** crop (towers nearby strike 6% faster).
+- **Indica** (slow, area, staying power): unlocks the **Garlic Smudge Pot** tower and the **Lavender** crop (pests nearby crawl 8% slower).
+- **Clover Cover** is open to both and pays $10 for every cleared wave.
+
+Saves from before strains existed load as they were. The game asks for a strain once and skips planting.
+
 ## Towers
 
 1. **Ladybug Nest** — eats mites and small pests.

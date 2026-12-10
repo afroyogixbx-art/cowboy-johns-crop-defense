@@ -7,7 +7,10 @@ import type { CSSProperties, ChangeEvent, ReactNode } from "./grok";
    ============================================================ */
 
 type Screen = "title" | "help" | "play" | "paused" | "victory" | "defeat";
-type TowerId = "ladybug" | "neem" | "sticky" | "scarecrow" | "mantis" | "predatory" | "uv" | "duster";
+type TowerId = "ladybug" | "neem" | "sticky" | "scarecrow" | "mantis" | "predatory" | "uv" | "duster" | "hummingbird" | "garlic";
+type Strain = "sativa" | "indica";
+type CropId = "clover" | "sativaCrop" | "indicaCrop";
+interface Crop { id: number; kind: CropId; x: number; y: number; born: number }
 type EnemyId = "mite" | "aphid" | "beetle" | "caterpillar" | "inchworm" | "gnat" | "mildew" | "queen" | "locust" | "king" | "joe";
 type Speaker = "john" | "joe" | "narrator";
 type TargetMode = "first" | "last" | "close" | "strong";
@@ -17,7 +20,7 @@ type Pt = { x: number; y: number };
 interface Upg { name: string; desc: string; cost: number }
 interface TowerDef {
   id: TowerId; name: string; short: string; cost: number; role: string; onPath: boolean; key: string; color: string;
-  paths: [Upg[], Upg[]];
+  paths: [Upg[], Upg[]]; strain?: Strain;
 }
 interface EnemyDef {
   id: EnemyId; name: string; hp: number; spd: number; reward: number; leak: number; r: number;
@@ -54,6 +57,7 @@ interface SaveData {
   v: 1; mapId: string; wave: number; cash: number; lives: number; maxLives: number; won40: boolean;
   towers: { kind: TowerId; x: number; y: number; a: number; b: number; tgt: TargetMode; charges: number; spent: number }[];
   seen: EnemyId[]; revealed?: boolean; freeUsed?: boolean; speed?: number;
+  strain?: Strain; crops?: { kind: CropId; x: number; y: number }[]; planting?: boolean;
 }
 interface Sim {
   screen: Screen; mapId: string; wave: number; waving: boolean; cash: number; lives: number; maxLives: number;
@@ -63,6 +67,7 @@ interface Sim {
   seen: EnemyId[]; dirty: boolean; over: boolean; pendingEnd: number; shake: number;
   revealed: boolean; joeHere: boolean; johnHere: boolean;
   freeUsed: boolean; cut: Cutscene | null;
+  strain: Strain | null; crops: Crop[]; planting: boolean; placingCrop: CropId | null;
 }
 
 const WW = 1000, WH = 800, PATH_W = 44, START_CASH = 0, START_LIVES = 100, MAX_WAVE = 40, SAVE_KEY = "cjcd-save-v1", CODE_PFX = "CJ1.";
@@ -130,7 +135,33 @@ const TOWERS: TowerDef[] = [
       [{ name: "Frequent Runs", desc: "The plane comes around sooner.", cost: 340 }, { name: "Crop Cover", desc: "More drops, and they find mildew.", cost: 765 }, { name: "Carpet Run", desc: "Bombs the whole dirt path.", cost: 1870 }, { name: "Air Show", desc: "Two planes, very often.", cost: 4250 }],
       [{ name: "Payload", desc: "Heavier dust charges.", cost: 385 }, { name: "Bunker Buster", desc: "Bigger blasts that bite armor.", cost: 850 }, { name: "Tank Buster", desc: "Devastating vs shells and bosses.", cost: 2040 }, { name: "Harvest Moon", desc: "A massive, burning payload.", cost: 4760 }],
     ] },
+  { id: "hummingbird", name: "Hummingbird Feeder", short: "Hummer", cost: 320, role: "Sativa only. Quick, long-reaching jabs that catch flyers.", onPath: false, key: "9", color: "#d0405a", strain: "sativa",
+    paths: [
+      [{ name: "Nectar Rush", desc: "Jabs 25% faster.", cost: 190 }, { name: "Second Feeder", desc: "Two hummingbirds dart at once.", cost: 430 }, { name: "Hover Swarm", desc: "Three birds and a wider patrol.", cost: 1020 }, { name: "Sugar High", desc: "A blur of beaks — much faster, harder jabs.", cost: 2650 }],
+      [{ name: "Keen Eyes", desc: "More range and a sharper beak.", cost: 210 }, { name: "Needle Beak", desc: "Pierces armor.", cost: 470 }, { name: "Glint Sight", desc: "Spots mildew.", cost: 1100 }, { name: "Ruby Throat", desc: "Huge reach and punishing jabs.", cost: 2900 }],
+    ] },
+  { id: "garlic", name: "Garlic Smudge Pot", short: "Smudge Pot", cost: 320, role: "Indica only. Heavy, calming smoke slows and stings every pest nearby.", onPath: false, key: "9", color: "#8a8478", strain: "indica",
+    paths: [
+      [{ name: "Deep Calm", desc: "The smoke slows pests harder and longer.", cost: 180 }, { name: "Heavy Haze", desc: "A wider cloud that reaches flying pests.", cost: 420 }, { name: "Drowsy Fog", desc: "Pests in the smoke nod off for a moment.", cost: 990 }, { name: "Couch Lock", desc: "A thick, lasting stupor.", cost: 2600 }],
+      [{ name: "Pungent", desc: "Stronger, stinging smoke.", cost: 200 }, { name: "Sulfur Mix", desc: "Bites armor and lingers.", cost: 460 }, { name: "Wide Plume", desc: "A bigger cloud that finds mildew.", cost: 1080 }, { name: "Knockout Blend", desc: "A brutal, burning cloud.", cost: 2850 }],
+    ] },
 ];
+
+/* ---------- strains & crops (pre-game planting) ---------- */
+interface CropDef { id: CropId; name: string; short: string; desc: string; strain?: Strain; r: number }
+const CROPS: Record<CropId, CropDef> = {
+  clover: { id: "clover", name: "Clover Cover", short: "Clover", desc: "+$10 every time you clear a wave.", r: 0 },
+  sativaCrop: { id: "sativaCrop", name: "Sunflower", short: "Sunflower", desc: "Towers in its glow strike 6% faster.", strain: "sativa", r: 110 },
+  indicaCrop: { id: "indicaCrop", name: "Lavender", short: "Lavender", desc: "Pests passing its scent crawl 8% slower.", strain: "indica", r: 110 },
+};
+const CIDS = Object.keys(CROPS) as CropId[];
+const MAX_CROPS = 2, CLOVER_BONUS = 10, SUN_MUL = 1.06, LAV_MUL = 0.92;
+const STRAINS: Record<Strain, { name: string; tag: string; tower: TowerId; crop: CropId }> = {
+  sativa: { name: "Sativa", tag: "Tall, airy and energetic — speed and reach.", tower: "hummingbird", crop: "sativaCrop" },
+  indica: { name: "Indica", tag: "Short, dense and calming — slow, area and staying power.", tower: "garlic", crop: "indicaCrop" },
+};
+function cropsFor(strain: Strain | null): CropId[] { return CIDS.filter((k) => !CROPS[k].strain || CROPS[k].strain === strain); }
+function towersFor(strain: Strain | null): TowerDef[] { return TOWERS.filter((d) => !d.strain || d.strain === strain); }
 
 const TDEF: Record<TowerId, TowerDef> = Object.fromEntries(TOWERS.map((d) => [d.id, d])) as Record<TowerId, TowerDef>;
 const TIDS = TOWERS.map((d) => d.id);
@@ -339,7 +370,57 @@ function canPlaceAt(s: Sim, kind: TowerId, x: number, y: number, ignoreId?: numb
     const min = def.onPath || TDEF[tw.kind].onPath ? 28 : 46;
     if (dist(x, y, tw.x, tw.y) < min) return false;
   }
+  for (const cr of s.crops) if (dist(x, y, cr.x, cr.y) < 34) return false;
   return true;
+}
+
+function canPlantAt(s: Sim, kind: CropId, x: number, y: number): boolean {
+  if (!s.strain || cropsFor(s.strain).indexOf(kind) < 0) return false;
+  if (blockedLand(x, y)) return false;
+  if (nearPath(x, y).d < PATH_W * 0.55 + 12) return false;
+  for (const cr of s.crops) if (dist(x, y, cr.x, cr.y) < 40) return false;
+  for (const tw of s.towers) if (dist(x, y, tw.x, tw.y) < 34) return false;
+  return true;
+}
+function plantCrop(s: Sim, kind: CropId, x: number, y: number): boolean {
+  if (!s.planting || s.crops.length >= MAX_CROPS || !canPlantAt(s, kind, x, y)) return false;
+  s.crops.push({ id: nid(s), kind, x, y, born: s.time });
+  if (s.crops.length >= MAX_CROPS) s.placingCrop = null;
+  s.dirty = true;
+  persist(s);
+  return true;
+}
+function digCrop(s: Sim, x: number, y: number): CropDef | null {
+  if (!s.planting) return null;
+  const i = s.crops.findIndex((c) => dist(x, y, c.x, c.y) < 20);
+  if (i < 0) return null;
+  const k = s.crops[i].kind;
+  s.crops.splice(i, 1);
+  persist(s);
+  return CROPS[k];
+}
+function pickStrain(s: Sim, st: Strain): void {
+  if (s.strain) return;
+  s.strain = st;
+  if (s.planting) say(s, (st === "sativa" ? "Sativa — tall and quick, like the hummingbirds. " : "Indica — stout and steady, like a slow Sunday. ") + "Now plant a couple crops on open ground, then hit Start Waves.", false, 9, "john");
+  else say(s, (st === "sativa" ? "Sativa it is. " : "Indica it is. ") + "Your new gear's in the shop, farmhand.", false, 7, "john");
+  persist(s);
+}
+function finishPlanting(s: Sim): boolean {
+  if (!s.planting || !s.strain) return false;
+  s.planting = false;
+  s.placingCrop = null;
+  persist(s);
+  return startWave(s);
+}
+function sunMul(s: Sim, tw: Tower): number {
+  for (const c of s.crops) if (c.kind === "sativaCrop" && dist(c.x, c.y, tw.x, tw.y) <= CROPS.sativaCrop.r) return SUN_MUL;
+  return 1;
+}
+function lavMul(s: Sim, e: Enemy): number {
+  if (e.flying) return 1;
+  for (const c of s.crops) if (c.kind === "indicaCrop" && dist(c.x, c.y, e.x, e.y) <= CROPS.indicaCrop.r) return LAV_MUL;
+  return 1;
 }
 
 /* ---------- save / load ---------- */
@@ -381,6 +462,7 @@ function simToSave(s: Sim): SaveData {
     v: 1, mapId: s.mapId, wave: s.wave, cash: s.cash, lives: s.lives, maxLives: s.maxLives, won40: s.won40,
     towers: s.towers.map((t) => ({ kind: t.kind, x: t.x, y: t.y, a: t.a, b: t.b, tgt: t.tgt, charges: t.charges, spent: t.spent })),
     seen: s.seen.slice(), revealed: s.revealed, freeUsed: s.freeUsed, speed: s.speed,
+    strain: s.strain ?? undefined, crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })), planting: s.planting,
   };
 }
 function exportCodeFrom(data: SaveData): string {
@@ -561,6 +643,8 @@ function baseStats(kind: TowerId): TStats {
   if (kind === "predatory") { z.range = 102; z.rof = 1.15; z.dmg = 1; z.dot = 5; z.dotT = 3.5; z.stacks = 1; }
   if (kind === "uv") { z.range = 126; z.rof = 0.5; z.dmg = 5; z.air = true; z.camo = true; z.camoDmg = 1.35; }
   if (kind === "duster") { z.range = 40; z.rof = 7; z.dmg = 10; z.air = true; z.planeCd = 7; z.planeDmg = 10; z.planeN = 8; z.splash = 28; }
+  if (kind === "hummingbird") { z.range = 150; z.rof = 0.34; z.dmg = 5; z.air = true; }
+  if (kind === "garlic") { z.range = 82; z.rof = 1.6; z.dmg = 4; z.targets = 12; z.slow = 0.3; z.slowT = 1.6; }
   return z;
 }
 
@@ -639,6 +723,24 @@ function statsFor(kind: TowerId, a: number, b: number): TStats {
     if (B >= 2) { s.pierce = 6; s.splash = 38; }
     if (B >= 3) { s.planeDmg += 16; s.bonus = { beetle: 1.6, king: 1.5, queen: 1.3 }; }
     if (B >= 4) { s.planeDmg += 22; s.dot = 8; s.dotT = 2.5; s.splash = 46; }
+  } else if (kind === "hummingbird") {
+    if (A >= 1) s.rof *= 0.75;
+    if (A >= 2) s.targets = 2;
+    if (A >= 3) { s.targets = 3; s.range += 20; }
+    if (A >= 4) { s.rof *= 0.7; s.dmg += 4; }
+    if (B >= 1) { s.range += 30; s.dmg += 2; }
+    if (B >= 2) { s.pierce = 4; s.dmg += 4; }
+    if (B >= 3) { s.camo = true; s.dmg += 4; }
+    if (B >= 4) { s.dmg += 18; s.range += 40; }
+  } else if (kind === "garlic") {
+    if (A >= 1) { s.slow = 0.45; s.slowT = 2.2; }
+    if (A >= 2) { s.range += 20; s.air = true; }
+    if (A >= 3) s.stun = 0.3;
+    if (A >= 4) { s.slow = 0.65; s.slowT = 3; s.stun = 0.5; }
+    if (B >= 1) s.dmg += 4;
+    if (B >= 2) { s.pierce = 4; s.dmg += 2; s.dot = 3; s.dotT = 2; }
+    if (B >= 3) { s.range += 24; s.camo = true; }
+    if (B >= 4) { s.dmg += 16; s.dot = 8; s.dotT = 2.5; }
   }
   return s;
 }
@@ -684,25 +786,78 @@ function goldGrad(c: CanvasRenderingContext2D, x: number, y: number, r: number, 
   g.addColorStop(0, a); g.addColorStop(1, b); return g;
 }
 
-function drawHempLeaf(c: CanvasRenderingContext2D, x: number, y: number, s: number, ang: number, col: string, wilt: number): void {
+/* ---------- realism helpers (plant, defenders, lighting — pest art is untouched) ---------- */
+let SHADOW_IMG: HTMLCanvasElement | null = null;
+/** Soft directional drop shadow. The sun sits top-left, so callers offset shadows down-right. */
+function castShadow(c: CanvasRenderingContext2D, x: number, y: number, rx: number, ry: number, a = 0.32): void {
+  if (!SHADOW_IMG) {
+    const cv = document.createElement("canvas"); cv.width = 64; cv.height = 64;
+    const g = cv.getContext("2d");
+    if (g) {
+      const gr = g.createRadialGradient(32, 32, 3, 32, 32, 32);
+      gr.addColorStop(0, "rgba(28,18,6,1)"); gr.addColorStop(0.5, "rgba(28,18,6,0.72)"); gr.addColorStop(1, "rgba(28,18,6,0)");
+      g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+    }
+    SHADOW_IMG = cv;
+  }
+  const ga = c.globalAlpha;
+  c.globalAlpha = ga * a;
+  c.drawImage(SHADOW_IMG, x - rx * 1.3, y - ry * 1.3, rx * 2.6, ry * 2.6);
+  c.globalAlpha = ga;
+}
+function easeOutCubic(k: number): number { const u = 1 - clamp(k, 0, 1); return 1 - u * u * u; }
+/** Gentle wind with slow gusts, shared by the plant, crops, windsock and smoke. */
+function windAt(t: number, x = 0): number {
+  const gust = Math.max(0, Math.sin(t * 0.23 + x * 0.001));
+  return Math.sin(t * 0.9 + x * 0.004) * 0.55 + Math.sin(t * 2.3 + x * 0.011) * 0.25 + gust * gust * gust * 0.5;
+}
+function mixHex(a: string, b: string, k: number): string {
+  const pa = parseInt(a.slice(1), 16), pb = parseInt(b.slice(1), 16);
+  const ch = (p: number, sh: number): number => (p >> sh) & 255;
+  const m = (sh: number): number => Math.round(ch(pa, sh) + (ch(pb, sh) - ch(pa, sh)) * clamp(k, 0, 1));
+  return "#" + ((1 << 24) + (m(16) << 16) + (m(8) << 8) + m(0)).toString(16).slice(1);
+}
+
+/** Palmate hemp fan leaf: 5–7 serrated lance leaflets with midribs, pointing up (-y) at ang = 0. */
+function drawHempLeaf(c: CanvasRenderingContext2D, x: number, y: number, s: number, ang: number, col: string, wilt: number, broad = 0.35): void {
   c.save(); c.translate(x, y); c.rotate(ang);
   const droop = wilt * 0.85;
   c.rotate(droop * (ang >= 0 ? 1 : -1) * 0.25);
-  c.fillStyle = col;
-  c.beginPath();
-  const leaflets = 7;
+  const leaflets = s < 13 ? 5 : 7;
+  const mid = (leaflets - 1) / 2;
+  const steps = SETTINGS.hd ? 9 : 5;
+  const dark = mixHex(col, "#0c240a", 0.4), light = mixHex(col, "#eaffb8", 0.28);
   for (let i = 0; i < leaflets; i++) {
-    const a = -Math.PI / 2 + (i - (leaflets - 1) / 2) * (0.34 + wilt * 0.12);
-    const len = s * (i === 3 ? 1.18 : i === 2 || i === 4 ? 0.96 : i === 1 || i === 5 ? 0.7 : 0.48) * (1 - wilt * 0.28);
-    const w = s * (i === 3 ? 0.24 : 0.16);
-    const lx = Math.cos(a) * len, ly = Math.sin(a) * len * (1 + wilt * 0.35);
-    const px = Math.cos(a + Math.PI / 2) * w, py = Math.sin(a + Math.PI / 2) * w;
-    c.moveTo(0, 0);
-    c.quadraticCurveTo(px * 1.7, py * 1.7, lx, ly);
-    c.quadraticCurveTo(-px * 1.7, -py * 1.7, 0, 0);
+    const off = i - mid;
+    const a = off * (0.34 + wilt * 0.14) * (1 + broad * 0.1);
+    const rel = 1 - Math.abs(off) / (mid + 1.1);
+    const len = s * (0.36 + rel * 0.84) * (1 - wilt * 0.22);
+    const w = len * (0.085 + broad * 0.095);
+    const bend = wilt * 0.55 * (off === 0 ? 0.4 : Math.sign(off));
+    c.save(); c.rotate(a);
+    const px = (u: number, side: number, wd: number): number => side * wd + bend * u * u * len * 0.35;
+    const wAt = (u: number): number => Math.sin(Math.PI * Math.pow(clamp(u, 0, 1), 0.7)) * w;
+    c.beginPath(); c.moveTo(0, 0);
+    for (let k = 0; k < steps; k++) {
+      const u0 = (k + 0.45) / steps, u1 = (k + 1) / steps;
+      c.lineTo(px(u0, -1, wAt(u0) * 0.8), -u0 * len);
+      if (k < steps - 1) c.lineTo(px(u1, -1, wAt(u1 - 0.12 / steps)), -u1 * len + len * 0.02);
+    }
+    c.lineTo(px(1, 0, 0), -len);
+    for (let k = steps - 1; k >= 0; k--) {
+      const u0 = (k + 0.45) / steps, u1 = (k + 1) / steps;
+      if (k < steps - 1) c.lineTo(px(u1, 1, wAt(u1 - 0.12 / steps)), -u1 * len + len * 0.02);
+      c.lineTo(px(u0, 1, wAt(u0) * 0.8), -u0 * len);
+    }
+    c.closePath();
+    const g = c.createLinearGradient(-w, 0, w * 0.6, -len);
+    g.addColorStop(0, dark); g.addColorStop(0.55, col); g.addColorStop(1, light);
+    c.fillStyle = g; c.fill();
+    c.strokeStyle = "rgba(14,30,8,0.55)"; c.lineWidth = Math.max(0.5, s * 0.022); c.lineJoin = "round"; c.stroke();
+    c.strokeStyle = "rgba(236,255,200,0.55)"; c.lineWidth = Math.max(0.4, s * 0.02);
+    c.beginPath(); c.moveTo(0, -len * 0.04); c.quadraticCurveTo(bend * len * 0.1, -len * 0.5, px(0.92, 0, 0), -len * 0.92); c.stroke();
+    c.restore();
   }
-  c.fill();
-  ink(c, Math.max(1.2, s * 0.07)); c.stroke();
   c.restore();
 }
 
@@ -763,29 +918,163 @@ function toonMouth(c: CanvasRenderingContext2D, x: number, y: number, w: number,
   }
 }
 
-function drawPlant(c: CanvasRenderingContext2D, wilt: number, t: number): void {
-  const sway = Math.sin(t * 1.6) * 0.14 * (1 - wilt * 0.45);
-  c.save();
-  shadowBlob(c, 0, 16, 36, 14, 0.32);
-  // top-down tub
-  oval(c, 0, 14, 34, 18, wilt > 0.55 ? "#6a4a28" : "#8a5a2a", 3);
-  oval(c, 0, 10, 28, 14, wilt > 0.55 ? "#3d6a28" : "#2f7a28", 2.2);
-  const col = wilt < 0.25 ? "#3cc84a" : wilt < 0.5 ? "#7cb830" : wilt < 0.75 ? "#c4a030" : "#a06828";
-  c.save();
-  c.rotate(sway);
-  c.translate(0, wilt * 8);
-  for (let i = 0; i < 9; i++) {
-    const a = (i / 9) * Math.PI * 2 + sway * 0.4;
-    const r = 22 + (i % 3) * 7;
-    drawHempLeaf(c, Math.cos(a) * r * 0.35, Math.sin(a) * r * 0.28 - 8, 22 - i, a + Math.PI / 2, col, wilt);
-  }
-  drawHempLeaf(c, 0, -10, 28, sway, col, wilt);
-  // bud face
-  disc(c, 0, -4, 9, wilt > 0.6 ? "#c8b060" : "#7ae05a", 2);
-  const blink = ((t * 0.7) % 4.2) > 4.0;
-  toonEyes(c, 0, -6, 3.1, blink || wilt > 0.8, 0, wilt * 0.8, false);
-  toonMouth(c, 0, -1.2, 5, wilt > 0.7 ? 0 : 0.05, wilt < 0.5);
+function drawPlantPot(c: CanvasRenderingContext2D, wilt: number): void {
+  castShadow(c, 8, 22, 38, 12, 0.4);
+  c.save(); c.translate(0, 8); c.scale(0.86, 0.86); c.translate(0, -8);
+  const pg = c.createLinearGradient(-26, 0, 26, 0);
+  pg.addColorStop(0, "#d48a56"); pg.addColorStop(0.45, "#b8643a"); pg.addColorStop(1, "#6e3418");
+  c.beginPath(); c.moveTo(-26, 6); c.lineTo(-21, 26); c.quadraticCurveTo(0, 31, 21, 26); c.lineTo(26, 6); c.closePath();
+  c.fillStyle = pg; c.fill(); c.strokeStyle = "rgba(40,16,6,0.7)"; c.lineWidth = 1.6; c.stroke();
+  c.beginPath(); c.ellipse(0, 6, 29, 9, 0, 0, Math.PI * 2);
+  c.fillStyle = goldGrad(c, -6, 2, 30, "#e8a070", "#9a4e28"); c.fill(); c.stroke();
+  c.beginPath(); c.ellipse(0, 6.5, 24.5, 6.6, 0, 0, Math.PI * 2);
+  const sg = c.createRadialGradient(-4, 4, 2, 0, 6, 25);
+  sg.addColorStop(0, wilt > 0.55 ? "#6a4e30" : "#4e3420"); sg.addColorStop(1, "#20140a");
+  c.fillStyle = sg; c.fill();
+  c.fillStyle = "rgba(235,230,215,0.7)";
+  for (let i = 0; i < 9; i++) { const a = i * 2.39, r = 6 + (i * 7) % 15; c.beginPath(); c.arc(Math.cos(a) * r, 6.5 + Math.sin(a) * r * 0.24, 0.8, 0, Math.PI * 2); c.fill(); }
   c.restore();
+}
+
+/** John's hemp plant: pot (optional), a real stalk with opposite leaf pairs, a top cola, and the little face. */
+function drawPlant(c: CanvasRenderingContext2D, wilt: number, t: number, strain: Strain | null = null, withPot = true): void {
+  const ind = strain === "indica", sat = strain === "sativa";
+  const broad = ind ? 0.9 : sat ? 0.12 : 0.4;
+  const H = 64 * (ind ? 0.86 : sat ? 1.06 : 1);
+  const healthy = ind ? "#2e7a36" : sat ? "#5cb83e" : "#44a23a";
+  const col = wilt < 0.25 ? healthy : wilt < 0.5 ? mixHex(healthy, "#a8b030", 0.55) : wilt < 0.75 ? "#b89a32" : "#8a6228";
+  const sway = Math.sin(t * 1.6) * 0.04;
+  c.save();
+  if (withPot) drawPlantPot(c, wilt);
+  const stemAt = (u: number): Pt => ({ x: Math.sin(u * Math.PI * 0.5) * wilt * 12 + sway * u * 20, y: 6 - u * H * (1 - wilt * 0.12) });
+  // stalk
+  c.lineCap = "round";
+  for (const [w, cl] of [[5.2, "rgba(30,40,12,0.6)"], [3.6, mixHex(col, "#6a5a2a", 0.45)]] as [number, string][]) {
+    c.strokeStyle = cl; c.lineWidth = w; c.beginPath();
+    for (let k = 0; k <= 8; k++) { const p = stemAt(k / 8); if (k === 0) c.moveTo(p.x, p.y); else c.lineTo(p.x, p.y); }
+    c.stroke();
+  }
+  // opposite leaf pairs; each node turns 90° from the last (decussate), lower leaves biggest
+  const nodes = ind ? 4 : 5;
+  for (let i = 0; i < nodes; i++) {
+    const u = 0.16 + i * (0.66 / (nodes - 1));
+    const p = stemAt(u);
+    const size = (ind ? 33 : 31) * (1 - u * 0.5);
+    const side = i % 2 === 0;
+    for (const sd of [-1, 1]) {
+      let th = sd * (side ? 1.2 - u * 0.35 : 0.55 + u * 0.1);
+      th += sd * wilt * 0.9;
+      const pet = size * (side ? 0.32 : 0.18);
+      const bx = p.x + Math.sin(th) * pet, by = p.y - Math.cos(th) * pet * (side ? 1 : 0.6);
+      c.strokeStyle = mixHex(col, "#2a3a10", 0.3); c.lineWidth = 1.3;
+      c.beginPath(); c.moveTo(p.x, p.y); c.lineTo(bx, by); c.stroke();
+      c.save(); c.translate(bx, by); if (!side) c.scale(1, 0.78);
+      drawHempLeaf(c, 0, 0, side ? size : size * 0.82, th, side ? col : mixHex(col, "#0c240a", 0.12), wilt, broad);
+      c.restore();
+    }
+  }
+  // top cola: small leaves around a dense bud with pistils
+  const top = stemAt(1);
+  for (const a of [-0.75, 0.75, -0.25, 0.25]) drawHempLeaf(c, top.x, top.y + 3, 11, a + wilt * 0.6 * Math.sign(a), col, wilt, broad);
+  const budC = wilt < 0.5 ? (ind ? "#6aa850" : "#96d070") : "#b8a860";
+  for (let k = 0; k < 6; k++) {
+    const by = top.y + 4 - k * 2.6, bx = top.x + Math.sin(k * 2.1) * 1.6;
+    c.beginPath(); c.ellipse(bx, by, 5.4 - k * 0.45, 3.4, 0, 0, Math.PI * 2);
+    c.fillStyle = goldGrad(c, bx, by, 6, mixHex(budC, "#ffffff", 0.25), mixHex(budC, "#1a3a10", 0.35)); c.fill();
+  }
+  if (wilt < 0.6) {
+    c.strokeStyle = wilt < 0.3 ? "rgba(236,150,70,0.9)" : "rgba(170,110,60,0.9)"; c.lineWidth = 0.7;
+    for (let k = 0; k < 10; k++) {
+      const a = k * 2.4, bx = top.x + Math.cos(a) * 4, by = top.y - 4 + Math.sin(a) * 6;
+      c.beginPath(); c.moveTo(bx, by); c.quadraticCurveTo(bx + Math.cos(a) * 2, by - 2, bx + Math.cos(a) * 3, by - 3.2); c.stroke();
+    }
+    if (SETTINGS.hd) { c.fillStyle = "rgba(255,255,245,0.8)"; for (let k = 0; k < 8; k++) { c.beginPath(); c.arc(top.x + Math.cos(k * 1.7) * 3.5, top.y - 2 + Math.sin(k * 2.3) * 6, 0.45, 0, Math.PI * 2); c.fill(); } }
+  }
+  // the little face lives on the cola
+  const blink = ((t * 0.7) % 4.2) > 4.0;
+  toonEyes(c, top.x, top.y + 6, 2.5, blink || wilt > 0.8, 0, wilt * 0.8, false);
+  toonMouth(c, top.x, top.y + 10.5, 4, wilt > 0.7 ? 0 : 0.05, wilt < 0.5);
+  c.restore();
+}
+
+let PLANT_SPR: { key: string; frames: HTMLCanvasElement[] } | null = null;
+/** Foliage-only plant frames for this strain, cached per wilt stage and render size. */
+function plantFrame(strain: Strain | null, wilt: number, worldScale: number, dpr: number): HTMLCanvasElement | null {
+  const sc = spriteScale();
+  const destP = SETTINGS.hd ? Math.max(1, Math.round(140 * worldScale * dpr)) : 0;
+  const key = String(strain) + "|" + sc + "|" + destP;
+  if (!PLANT_SPR || PLANT_SPR.key !== key) {
+    const frames: HTMLCanvasElement[] = [];
+    for (let i = 0; i < 5; i++) {
+      const p = makeC(Math.round(140 * sc), Math.round(140 * sc));
+      const pc = p.getContext("2d");
+      if (pc) { prepCtx(pc, true); pc.scale(sc, sc); pc.translate(70, 84); drawPlant(pc, i / 4, 0, strain, false); }
+      frames.push(destP ? downscaleC(p, destP, destP) : p);
+    }
+    PLANT_SPR = { key, frames };
+  }
+  return PLANT_SPR.frames[clamp(Math.floor(wilt * 4.999), 0, 4)] ?? null;
+}
+
+/** Sun from the top-left and a soft vignette, baked once into the HD farm layer (never drawn over pests). */
+function drawSunlight(c: CanvasRenderingContext2D): void {
+  const g = c.createRadialGradient(120, -60, 40, 120, -60, 1050);
+  g.addColorStop(0, "rgba(255,240,190,0.24)"); g.addColorStop(0.45, "rgba(255,228,168,0.07)"); g.addColorStop(1, "rgba(0,0,0,0)");
+  c.fillStyle = g; c.fillRect(0, 0, WW, WH);
+  const v = c.createRadialGradient(WW * 0.42, WH * 0.42, Math.min(WW, WH) * 0.38, WW * 0.5, WH * 0.5, Math.max(WW, WH) * 0.78);
+  v.addColorStop(0, "rgba(10,22,6,0)"); v.addColorStop(1, "rgba(10,24,6,0.26)");
+  c.fillStyle = v; c.fillRect(0, 0, WW, WH);
+}
+
+/* ---------- crops planted before wave 1 ---------- */
+function drawTrefoil(c: CanvasRenderingContext2D, x: number, y: number, r: number, ang: number): void {
+  c.save(); c.translate(x, y); c.rotate(ang);
+  for (let k = 0; k < 3; k++) {
+    c.rotate(Math.PI * 2 / 3);
+    c.beginPath(); c.ellipse(0, -r * 0.55, r * 0.5, r * 0.6, 0, 0, Math.PI * 2);
+    c.fillStyle = goldGrad(c, 0, -r * 0.6, r * 0.7, "#6cc458", "#2a7a2a"); c.fill();
+    c.strokeStyle = "rgba(230,255,220,0.55)"; c.lineWidth = 0.6;
+    c.beginPath(); c.moveTo(-r * 0.25, -r * 0.45); c.lineTo(0, -r * 0.62); c.lineTo(r * 0.25, -r * 0.45); c.stroke();
+  }
+  c.restore();
+}
+function drawCrop(c: CanvasRenderingContext2D, kind: CropId, t: number, grow: number): void {
+  const g = Math.max(0.12, easeOutCubic(grow));
+  castShadow(c, 4, 6, 14 * g + 3, 6 * g + 2, 0.3);
+  c.beginPath(); c.ellipse(0, 3, 11, 4.6, 0, 0, Math.PI * 2);
+  c.fillStyle = goldGrad(c, -2, 2, 12, "#8a6440", "#3a2414"); c.fill();
+  c.save(); c.translate(0, 3); c.scale(g, g); c.translate(0, -3);
+  const w = windAt(t, 0);
+  if (kind === "clover") {
+    for (let i = 0; i < 7; i++) { const a = i * 0.9 + 0.3, r = 4 + (i % 3) * 3; drawTrefoil(c, Math.cos(a) * r, Math.sin(a) * r * 0.55 - 1, 3.3, a + w * 0.12); }
+    for (const [fx, fy] of [[-3, -7], [6, -5]]) {
+      for (let k = 0; k < 9; k++) { const a = k * 2.4, rr2 = (k % 3) * 0.9; c.beginPath(); c.arc(fx + w * 0.8 + Math.cos(a) * rr2, fy + Math.sin(a) * rr2, 1.1, 0, Math.PI * 2); c.fillStyle = k % 2 ? "#fff6f8" : "#f0c8d8"; c.fill(); }
+    }
+  } else if (kind === "sativaCrop") {
+    for (const sd of [-1, 1]) {
+      c.save(); c.translate(sd * 5, 0); c.rotate(sd * 0.9 + w * 0.05);
+      c.beginPath(); c.ellipse(0, -4, 3.6, 6, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, 0, -5, 7, "#7ac84c", "#2e6a1e"); c.fill();
+      c.restore();
+    }
+    const hx = -2 + w * 1.4, hy = -13;
+    c.strokeStyle = "#4a7a22"; c.lineWidth = 2; c.beginPath(); c.moveTo(0, 2); c.quadraticCurveTo(0, -6, hx, hy); c.stroke();
+    for (let k = 0; k < 16; k++) {
+      const a = (k / 16) * Math.PI * 2;
+      c.save(); c.translate(hx, hy); c.rotate(a);
+      c.beginPath(); c.ellipse(0, -6.3, 1.5, 3, 0, 0, Math.PI * 2); c.fillStyle = k % 2 ? "#ffd23a" : "#f4b820"; c.fill();
+      c.restore();
+    }
+    c.beginPath(); c.arc(hx, hy, 4.4, 0, Math.PI * 2); c.fillStyle = goldGrad(c, hx, hy, 5, "#7a4a1c", "#2a1606"); c.fill();
+    if (SETTINGS.hd) { c.fillStyle = "rgba(240,200,120,0.5)"; for (let k = 0; k < 14; k++) { const a = k * 2.4, r = Math.sqrt(k) * 1.1; c.beginPath(); c.arc(hx + Math.cos(a) * r, hy + Math.sin(a) * r, 0.4, 0, Math.PI * 2); c.fill(); } }
+  } else {
+    c.lineCap = "round";
+    for (let k = 0; k < 9; k++) { const a = -Math.PI / 2 + (k - 4) * 0.28; c.strokeStyle = k % 2 ? "#8aa888" : "#6a8a6a"; c.lineWidth = 1.3; c.beginPath(); c.moveTo(0, 2); c.lineTo(Math.cos(a) * 9, 2 + Math.sin(a) * 6); c.stroke(); }
+    for (let k = 0; k < 7; k++) {
+      const bx = (k - 3) * 2.2, len = 13 + (k % 3) * 2.5, tip = bx * 1.6 + w * 2.2 * (len / 14);
+      c.strokeStyle = "#6a8a5a"; c.lineWidth = 0.9; c.beginPath(); c.moveTo(bx * 0.4, 2); c.quadraticCurveTo(bx, -len * 0.5, tip, -len); c.stroke();
+      for (let j = 0; j < 4; j++) { const u = 0.68 + j * 0.1; c.beginPath(); c.ellipse(bx * 0.4 + (tip - bx * 0.4) * u, 2 - (len + 2) * u, 1.3, 1.8, 0, 0, Math.PI * 2); c.fillStyle = j % 2 ? "#9a7ae0" : "#7a5ac8"; c.fill(); }
+    }
+  }
   c.restore();
 }
 
@@ -1437,129 +1726,378 @@ function starBurst(c: CanvasRenderingContext2D, x: number, y: number, r: number,
   c.closePath(); fillStroke(c, fill, 2);
 }
 
-function drawLadybugTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number, ang: number): void {
-  shadowBlob(c, 0, 10, 16, 7, 0.28);
-  oval(c, 0, 2, 16, 12, "#c47828", 2.8);
-  // sticks / nest weave
-  ink(c, 1.5); c.strokeStyle = "#6a3a10";
-  for (let i = 0; i < 5; i++) { c.beginPath(); c.arc(0, 2, 6 + i * 2, 0.2, Math.PI - 0.2); c.stroke(); }
-  const bugs = 1 + (a >= 2 ? 1 : 0) + (a >= 3 ? 1 : 0);
-  for (let i = 0; i < bugs; i++) {
-    const a0 = ang + i * 0.9 + t * 0.4;
-    const fly = anim > 0 ? 10 + (1 - anim / 0.32) * 16 : 0;
-    const lx = Math.cos(a0) * (6 + fly), ly = Math.sin(a0) * (5 + fly * 0.6);
-    disc(c, lx, ly, 5, "#e23a2c", 2);
-    c.fillStyle = INK;
-    c.fillRect(lx - 0.6, ly - 3, 1.2, 6);
-    disc(c, lx + 2.4, ly - 1.2, 1.5, "#fffdf0", 1);
+/** A seven-spot ladybird seen from above, facing +x after rotation. open > 0 shows its flight wings. */
+function drawLadybug(c: CanvasRenderingContext2D, x: number, y: number, r: number, ang: number, open: number, t: number): void {
+  c.save(); c.translate(x, y); c.rotate(ang);
+  if (open > 0) {
+    const fl = Math.sin(t * 80) * 0.35;
+    c.fillStyle = "rgba(232,238,246," + (0.35 * open).toFixed(3) + ")";
+    c.beginPath(); c.ellipse(-r * 0.2, -r * 0.95, r * 1.15, r * 0.42, -0.5 + fl, 0, Math.PI * 2); c.fill();
+    c.beginPath(); c.ellipse(-r * 0.2, r * 0.95, r * 1.15, r * 0.42, 0.5 - fl, 0, Math.PI * 2); c.fill();
   }
-  if (b > 0) disc(c, 0, 2, 3, "#f0d060", 1.4);
+  c.strokeStyle = "#1a1008"; c.lineWidth = Math.max(0.5, r * 0.13); c.lineCap = "round";
+  for (const sd of [-1, 1]) for (let k = 0; k < 3; k++) { const lx = r * (0.45 - k * 0.45); c.beginPath(); c.moveTo(lx, sd * r * 0.6); c.lineTo(lx - r * 0.18, sd * r * 1.08); c.stroke(); }
+  c.beginPath(); c.ellipse(r * 0.72, 0, r * 0.42, r * 0.6, 0, 0, Math.PI * 2); c.fillStyle = "#16100a"; c.fill();
+  c.fillStyle = "#f4f0e0";
+  c.beginPath(); c.ellipse(r * 0.78, -r * 0.33, r * 0.14, r * 0.12, 0, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.ellipse(r * 0.78, r * 0.33, r * 0.14, r * 0.12, 0, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.ellipse(-r * 0.1, 0, r, r * 0.9, 0, 0, Math.PI * 2);
+  const g = c.createRadialGradient(-r * 0.35, -r * 0.4, r * 0.1, -r * 0.1, 0, r * 1.05);
+  g.addColorStop(0, "#ff7a5a"); g.addColorStop(0.55, "#d8261a"); g.addColorStop(1, "#7a0e08");
+  c.fillStyle = g; c.fill();
+  c.strokeStyle = "rgba(30,6,2,0.7)"; c.lineWidth = Math.max(0.4, r * 0.08);
+  c.beginPath(); c.moveTo(r * 0.36, 0); c.lineTo(-r * 1.05, 0); c.stroke();
+  c.fillStyle = "#16100a";
+  c.beginPath(); c.arc(r * 0.32, 0, r * 0.2, 0, Math.PI * 2); c.fill();
+  for (const sd of [-1, 1]) {
+    c.beginPath(); c.arc(-r * 0.15, sd * r * 0.48, r * 0.2, 0, Math.PI * 2); c.fill();
+    c.beginPath(); c.arc(-r * 0.68, sd * r * 0.3, r * 0.15, 0, Math.PI * 2); c.fill();
+    c.beginPath(); c.arc(r * 0.18, sd * r * 0.62, r * 0.12, 0, Math.PI * 2); c.fill();
+  }
+  c.fillStyle = "rgba(255,255,255,0.5)";
+  c.beginPath(); c.ellipse(-r * 0.25, -r * 0.42, r * 0.28, r * 0.12, -0.3, 0, Math.PI * 2); c.fill();
+  c.restore();
+}
+
+function drawLadybugTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number, ang: number): void {
+  const R = 15 + Math.min(4, a + b) * 0.9;
+  castShadow(c, 5, 9, R + 3, R * 0.62, 0.36);
+  c.beginPath(); c.ellipse(0, 3, R, R * 0.74, 0, 0, Math.PI * 2);
+  c.fillStyle = goldGrad(c, 0, 3, R * 1.1, "#e4b86c", "#7a4e1c"); c.fill();
+  c.lineCap = "round";
+  for (let i = 0; i < 14; i++) {
+    const rr2 = R * (0.5 + (i % 5) * 0.11), a0 = (i * 2.39) % 6.28;
+    c.strokeStyle = i % 3 === 0 ? "rgba(90,52,18,0.8)" : i % 3 === 1 ? "rgba(244,212,150,0.75)" : "rgba(150,98,42,0.85)";
+    c.lineWidth = 1.1;
+    c.beginPath(); c.ellipse(0, 3, rr2, rr2 * 0.74, 0, a0, a0 + 1.3); c.stroke();
+  }
+  c.beginPath(); c.ellipse(0, 2.5, R * 0.48, R * 0.32, 0, 0, Math.PI * 2);
+  const hg = c.createRadialGradient(1, 3.5, 1, 0, 2.5, R * 0.5);
+  hg.addColorStop(0, "rgba(22,12,4,0.9)"); hg.addColorStop(1, "rgba(70,40,14,0.6)");
+  c.fillStyle = hg; c.fill();
+  c.strokeStyle = "rgba(40,22,8,0.6)"; c.lineWidth = 1.2; c.beginPath(); c.ellipse(0, 3, R, R * 0.74, 0, 0, Math.PI * 2); c.stroke();
+  if (b > 0) {
+    const hr = 2 + b * 0.45;
+    c.beginPath(); c.arc(R * 0.42, -R * 0.12, hr, 0, Math.PI * 2); c.fillStyle = goldGrad(c, R * 0.42, -R * 0.12, hr, "#ffe89a", "#c88a10"); c.fill();
+    c.fillStyle = "rgba(255,255,255,0.7)"; c.beginPath(); c.arc(R * 0.42 - hr * 0.35, -R * 0.12 - hr * 0.35, hr * 0.3, 0, Math.PI * 2); c.fill();
+  }
+  const bugs = 1 + (a >= 2 ? 1 : 0) + (a >= 3 ? 1 : 0);
+  const br = 4.2 + (b >= 2 ? 0.6 : 0);
+  for (let i = 0; i < bugs; i++) {
+    const home = i * 2.1 + 0.6 + Math.sin(t * 0.55 + i * 1.7) * 0.45;
+    let x = Math.cos(home) * R * 0.66, y = 2 + Math.sin(home) * R * 0.48;
+    let head = home + Math.PI / 2 * (Math.cos(t * 0.55 + i * 1.7) >= 0 ? 1 : -1);
+    let open = 0;
+    if (anim > 0 && i === 0) {
+      const k = 1 - anim / 0.32;
+      const d = easeOutCubic(k) * 22;
+      x += Math.cos(ang) * d; y += Math.sin(ang) * d - Math.sin(Math.PI * k) * 4;
+      head = ang; open = 1;
+    }
+    drawLadybug(c, x, y, br, head, open, t + i);
+  }
 }
 
 function drawNeemTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number, ang: number): void {
-  shadowBlob(c, 0, 12, 14, 7, 0.26);
-  c.beginPath(); rr(c, -11, -10, 22, 22, 5); fillStroke(c, "#3d7a24", 2.6);
-  oval(c, 0, -2, 8, 6, "#b6e05a", 2);
+  castShadow(c, 5, 10, 16, 9, 0.36);
+  const tank: [string, string] = b >= 1 ? ["#e8c050", "#8a6410"] : ["#86c850", "#2c661a"];
+  c.beginPath(); rr(c, -11, -12, 22, 24, 8);
+  c.fillStyle = goldGrad(c, 0, 0, 17, tank[0], tank[1]); c.fill();
+  c.strokeStyle = "rgba(20,30,8,0.65)"; c.lineWidth = 1.4; c.stroke();
+  c.beginPath(); c.ellipse(0, -10.5, 9.5, 3.6, 0, 0, Math.PI * 2); c.fillStyle = mixHex(tank[0], "#ffffff", 0.25); c.fill();
+  c.fillStyle = "rgba(255,250,224,0.9)"; c.fillRect(-11, -2, 22, 7);
+  c.fillStyle = "#2a4a14"; c.font = "bold 6px Georgia, serif"; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText("NEEM", 0, 1.6);
+  const pump = c.createLinearGradient(-2, 0, 2, 0); pump.addColorStop(0, "#d8dce0"); pump.addColorStop(1, "#6a7078");
+  c.fillStyle = pump; c.fillRect(-1.6, -20, 3.2, 9);
+  c.fillStyle = "#1a1a1a"; c.fillRect(-5, -21.5, 10, 2.4);
+  if (a >= 2) {
+    c.beginPath(); c.arc(7, -8, 3, 0, Math.PI * 2); c.fillStyle = "#f4f4ee"; c.fill(); c.strokeStyle = "#4a4a4a"; c.lineWidth = 0.8; c.stroke();
+    c.beginPath(); c.moveTo(7, -8); c.lineTo(7 + Math.cos(-0.8 + Math.sin(t * 3) * 0.1) * 2.4, -8 + Math.sin(-0.8) * 2.4); c.stroke();
+  }
+  c.fillStyle = "rgba(255,255,255,0.35)"; c.beginPath(); rr(c, -8, -9, 3, 15, 1.5); c.fill();
   c.save(); c.rotate(ang);
-  c.beginPath(); rr(c, 8, -4, 14, 8, 3); fillStroke(c, "#d8e070", 2);
+  c.strokeStyle = "#1e1e1e"; c.lineWidth = 2; c.lineCap = "round";
+  c.beginPath(); c.moveTo(4, 7); c.quadraticCurveTo(12, 8, 15, 0); c.stroke();
+  const brass = c.createLinearGradient(0, -1.5, 0, 1.5); brass.addColorStop(0, "#f8e090"); brass.addColorStop(1, "#8a6a20");
+  c.strokeStyle = brass; c.lineWidth = 2.6; c.beginPath(); c.moveTo(14, 0); c.lineTo(25 + (a >= 4 ? 3 : 0), 0); c.stroke();
+  c.fillStyle = "#3a3a3a"; c.beginPath(); c.moveTo(25, -1.8); c.lineTo(28, -2.6); c.lineTo(28, 2.6); c.lineTo(25, 1.8); c.closePath(); c.fill();
   if (anim > 0) {
-    c.globalAlpha = anim / 0.32;
-    oval(c, 28, 0, 12 + (0.32 - anim) * 20, 8, "rgba(180,224,90,0.55)", 0);
-    c.globalAlpha = 1;
+    const k = 1 - anim / 0.32;
+    const tint = b >= 1 ? "220,200,90" : "190,230,110";
+    for (let j = 0; j < 12; j++) {
+      const dx = 28 + easeOutCubic(k) * (14 + j * 2.6), dy = (j - 5.5) * k * (2.4 + a * 0.3);
+      c.fillStyle = "rgba(" + tint + "," + ((1 - k) * 0.6).toFixed(3) + ")";
+      c.beginPath(); c.arc(dx, dy, 1.3 + k * 1.4, 0, Math.PI * 2); c.fill();
+    }
   }
   c.restore();
-  c.fillStyle = "#e8f090"; c.font = "bold 8px Georgia, serif"; c.textAlign = "center"; c.fillText("NEEM", 0, 6);
-  void t; void a; void b;
 }
 
 function drawStickyTower(c: CanvasRenderingContext2D, a: number, b: number, t = 0, anim = 0): void {
-  oval(c, 0, 0, 18, 12, "#e8b84a", 2.6);
-  oval(c, 0, 0, 12, 8, "#f4d878", 1.8);
-  const wob = Math.sin(t * 4) * 1;
-  disc(c, -4 + wob, -2, 3, "rgba(80,40,10,0.35)", 0);
-  disc(c, 5, 2, 2.2, "rgba(80,40,10,0.3)", 0);
+  const W = a >= 2 ? 19 : 16;
+  castShadow(c, 3, 5, W + 2, W * 0.6, 0.24);
+  c.beginPath(); c.ellipse(0, 2, W + 3, W * 0.58, 0, 0, Math.PI * 2);
+  c.fillStyle = a >= 4 ? "rgba(214,140,30,0.5)" : "rgba(240,200,80,0.32)"; c.fill();
+  c.beginPath(); rr(c, -W * 0.75, -W * 0.45, W * 1.5, W * 0.9, 2);
+  const cg = c.createLinearGradient(-W, -W, W, W); cg.addColorStop(0, "#fff48a"); cg.addColorStop(1, "#d8b420");
+  c.fillStyle = cg; c.fill(); c.strokeStyle = "rgba(110,80,10,0.7)"; c.lineWidth = 1; c.stroke();
+  c.strokeStyle = "rgba(120,96,20,0.28)"; c.lineWidth = 0.6;
+  for (let gx = -W * 0.75 + 4; gx < W * 0.75; gx += 4) { c.beginPath(); c.moveTo(gx, -W * 0.45); c.lineTo(gx, W * 0.45); c.stroke(); }
+  for (let gy = -W * 0.45 + 4; gy < W * 0.45; gy += 4) { c.beginPath(); c.moveTo(-W * 0.75, gy); c.lineTo(W * 0.75, gy); c.stroke(); }
+  const wob = Math.sin(t * 4) * 0.6;
+  c.fillStyle = "rgba(60,36,10,0.6)";
+  c.beginPath(); c.arc(-4 + wob, -2, 1.4, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.arc(5, 2, 1.1, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.arc(1, -4, 0.9, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "rgba(255,255,255,0.4)"; c.beginPath(); c.moveTo(-W * 0.6, -W * 0.4); c.lineTo(-W * 0.2, -W * 0.4); c.lineTo(-W * 0.5, W * 0.4); c.lineTo(-W * 0.72, W * 0.4); c.closePath(); c.fill();
   if (b > 0) {
-    ink(c, 2); c.beginPath(); c.moveTo(-10, 0); c.lineTo(0, -8); c.lineTo(10, 0); c.stroke();
+    for (let k = 0; k < 8; k++) {
+      const an = (k / 8) * Math.PI * 2, rx = W * 0.98, ry = W * 0.62;
+      const px = Math.cos(an) * rx, py = Math.sin(an) * ry + 1;
+      c.save(); c.translate(px, py); c.rotate(an);
+      c.beginPath(); c.moveTo(-1.4, 0); c.lineTo(3.4 + b * 0.4, 0); c.lineTo(-1.4, 1.6); c.closePath();
+      c.fillStyle = b >= 2 ? "#5a5e66" : "#7a5228"; c.fill();
+      c.restore();
+    }
   }
-  void a; void anim;
+  if (b >= 3) { c.strokeStyle = "#8a9098"; c.lineWidth = 1.6; c.beginPath(); c.ellipse(0, 1, W * 0.95, W * 0.6, 0, 0, Math.PI * 2); c.stroke(); }
+  void anim;
 }
 
 function drawScarecrowTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number, ang: number): void {
-  shadowBlob(c, 0, 12, 14, 6, 0.26);
-  const rec = anim > 0 ? -6 * (anim / 0.32) : 0;
-  c.save(); c.rotate(ang);
+  castShadow(c, 6, 10, 15, 8, 0.38);
+  const rec = anim > 0 ? -5 * Math.sin(Math.PI * (anim / 0.32)) : 0;
+  c.save(); c.rotate(ang + Math.sin(t * 1.3) * 0.03);
   c.translate(rec, 0);
-  // coat + hat from above
-  oval(c, 0, 2, 13, 11, "#c46a28", 2.6);
-  oval(c, 2, 0, 10, 8, "#d88a40", 2);
-  oval(c, 1, -6, 14, 7, "#6a3a14", 2.4); // hat brim
-  disc(c, 1, -6, 5, "#4a2810", 2);
-  toonEyes(c, 4, 0, 2.2, blinkAt(t, 20), 0.5, 0);
-  // revolver
-  c.beginPath(); rr(c, 10, -3, 14, 6, 2); fillStroke(c, "#2a2418", 2);
-  if (anim > 0) {
-    c.globalAlpha = anim / 0.32;
-    starBurst(c, 26, 0, 8 + (0.32 - anim) * 10, 6, "#fff3a0");
-    c.globalAlpha = 1;
-  }
+  c.beginPath(); c.ellipse(-1, 0, 9, 13, 0, 0, Math.PI * 2);
+  c.fillStyle = goldGrad(c, -1, 0, 14, "#d8683e", "#6a2410"); c.fill();
+  c.save(); c.clip();
+  c.strokeStyle = "rgba(40,10,0,0.3)"; c.lineWidth = 1.2;
+  for (let k = -12; k <= 12; k += 4) { c.beginPath(); c.moveTo(-10, k); c.lineTo(9, k); c.stroke(); }
+  for (let k = -9; k <= 9; k += 4) { c.beginPath(); c.moveTo(k, -13); c.lineTo(k, 13); c.stroke(); }
   c.restore();
-  void a; void b;
+  c.strokeStyle = "#e8c860"; c.lineWidth = 0.9;
+  for (const sd of [-1, 1]) for (let k = 0; k < 4; k++) { c.beginPath(); c.moveTo(-2 + k, sd * 12); c.lineTo(-3 + k * 1.6, sd * (15 + (k % 2) * 1.5)); c.stroke(); }
+  const gun = (gy: number): void => {
+    const L = 13 + (b >= 1 ? 4 : 0);
+    const mg = c.createLinearGradient(0, gy - 2.5, 0, gy + 2.5); mg.addColorStop(0, "#9aa0a8"); mg.addColorStop(0.5, "#3a3e44"); mg.addColorStop(1, "#16181c");
+    c.fillStyle = "#5a3a1e"; c.beginPath(); rr(c, 6, gy - 2.2, 5, 4.4, 1.2); c.fill();
+    c.fillStyle = mg; c.beginPath(); rr(c, 9, gy - 1.6, L, 3.2, 1); c.fill();
+    c.beginPath(); c.arc(11.5, gy, 2.5, 0, Math.PI * 2); c.fill();
+    if (b >= 4) { c.fillStyle = "#22262a"; c.fillRect(12, gy - 3.6, 8, 1.6); }
+    if (anim > 0) { c.globalAlpha = anim / 0.32; starBurst(c, 9 + L + 3, gy, 5 + (0.32 - anim) * 12, 6, "#fff3a0"); c.globalAlpha = 1; }
+  };
+  c.strokeStyle = "#a88a5a"; c.lineWidth = 3; c.lineCap = "round";
+  c.beginPath(); c.moveTo(0, 5); c.lineTo(8, 1); c.stroke();
+  gun(0);
+  if (a >= 3) { c.beginPath(); c.moveTo(0, -5); c.lineTo(7, -6); c.stroke(); gun(-7); }
+  c.beginPath(); c.ellipse(5.5, 0, 3.6, 4.6, 0, 0, Math.PI * 2); c.fillStyle = "#d8c49a"; c.fill();
+  c.beginPath(); c.ellipse(0, 0, 12.5, 11.5, 0, 0, Math.PI * 2);
+  c.fillStyle = goldGrad(c, 0, 0, 13, "#f4dc96", "#a8782c"); c.fill();
+  c.strokeStyle = "rgba(120,80,20,0.4)"; c.lineWidth = 0.7;
+  for (const r2 of [10, 8.2]) { c.beginPath(); c.ellipse(0, 0, r2, r2 * 0.92, 0, 0, Math.PI * 2); c.stroke(); }
+  c.beginPath(); c.ellipse(-0.5, 0, 6, 5.4, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, -1, -1, 6.5, "#e8c878", "#8a6020"); c.fill();
+  c.strokeStyle = "#8a1e14"; c.lineWidth = 1.3; c.beginPath(); c.ellipse(-0.5, 0, 6, 5.4, 0, 0, Math.PI * 2); c.stroke();
+  c.restore();
 }
 
 function drawMantisTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number, ang: number): void {
-  shadowBlob(c, 0, 12, 13, 6, 0.26);
-  disc(c, 0, 4, 7, "#8a6a30", 2.2); // post
-  const swipe = anim > 0 ? (0.32 - anim) * 2.4 - 0.6 : Math.sin(t * 2) * 0.15;
-  oval(c, 0, -2, 9, 11, "#6ec02a", 2.6);
-  disc(c, 3, -8, 5.5, "#8ae048", 2);
-  toonEyes(c, 4, -9, 2.3, blinkAt(t, 21), 0.4, -0.2);
-  c.save(); c.rotate(ang + swipe);
-  ink(c, 3); c.strokeStyle = "#3a8a18";
-  c.beginPath(); c.moveTo(4, -2); c.lineTo(18, -10); c.lineTo(22, -4); c.stroke();
-  c.beginPath(); c.moveTo(4, 2); c.lineTo(18, 10); c.lineTo(22, 4); c.stroke();
+  castShadow(c, 6, 10, 13, 7, 0.36);
+  c.beginPath(); c.arc(0, 4, 9, 0, Math.PI * 2);
+  c.fillStyle = goldGrad(c, 0, 4, 10, "#c09458", "#5a3a1a"); c.fill();
+  c.strokeStyle = "rgba(60,36,14,0.45)"; c.lineWidth = 0.7;
+  for (const r2 of [6.5, 4, 1.8]) { c.beginPath(); c.arc(0.4, 4.2, r2, 0, Math.PI * 2); c.stroke(); }
+  c.beginPath(); c.moveTo(0, 4); c.lineTo(6, 8); c.stroke();
+  const strike = anim > 0 ? Math.sin(Math.PI * (anim / 0.32)) : 0;
+  const sway = Math.sin(t * 2.1) * 0.12 + windAt(t) * 0.05;
+  c.save(); c.translate(0, 1); c.rotate(ang + sway * (1 - strike));
+  const body: [string, string] = b >= 4 ? ["#e0c8d8", "#8a5a7a"] : b >= 2 ? ["#a8d058", "#3a6a18"] : ["#b4e468", "#3f7a1e"];
+  c.strokeStyle = mixHex(body[1], "#000000", 0.2); c.lineWidth = 0.8; c.lineCap = "round";
+  for (const sd of [-1, 1]) {
+    const st2 = Math.sin(t * 3 + sd) * 0.6;
+    c.beginPath(); c.moveTo(-1, sd * 1); c.lineTo(-4 + st2, sd * 6.5); c.lineTo(-7 + st2, sd * 8); c.stroke();
+    c.beginPath(); c.moveTo(1, sd * 1); c.lineTo(2 - st2, sd * 6.5); c.lineTo(0 - st2, sd * 8.5); c.stroke();
+  }
+  c.beginPath(); c.ellipse(-8, 0, 9, 4.2, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, -8, -1, 9, body[0], body[1]); c.fill();
+  c.beginPath(); c.ellipse(-7, 0, 8, 3.1, 0, 0, Math.PI * 2); c.fillStyle = "rgba(210,245,170,0.45)"; c.fill();
+  c.strokeStyle = "rgba(30,60,10,0.35)"; c.lineWidth = 0.5;
+  for (let k = 0; k < 4; k++) { c.beginPath(); c.moveTo(-13 + k * 3, -3); c.lineTo(-13 + k * 3, 3); c.stroke(); }
+  c.strokeStyle = body[1]; c.lineWidth = 2.6; c.beginPath(); c.moveTo(-1, 0); c.lineTo(7, 0); c.stroke();
+  c.strokeStyle = body[0]; c.lineWidth = 1.5; c.beginPath(); c.moveTo(-1, 0); c.lineTo(7, 0); c.stroke();
+  c.beginPath(); c.moveTo(7.5, -3.4); c.lineTo(12.5, 0); c.lineTo(7.5, 3.4); c.closePath(); c.fillStyle = body[0]; c.fill();
+  for (const sd of [-1, 1]) {
+    c.beginPath(); c.arc(8.2, sd * 3, 1.6, 0, Math.PI * 2); c.fillStyle = "#d8c870"; c.fill();
+    c.beginPath(); c.arc(8.6, sd * 3, 0.5, 0, Math.PI * 2); c.fillStyle = "#1a1008"; c.fill();
+  }
+  c.strokeStyle = body[1]; c.lineWidth = 1.7; c.lineJoin = "round";
+  for (const sd of [-1, 1]) {
+    const ex = 9 + strike * 9, tx = 13 + strike * 13;
+    c.beginPath(); c.moveTo(5, sd * 1.2); c.lineTo(ex, sd * (4.6 - strike * 2)); c.lineTo(tx, sd * (1.6 - strike * 0.6)); c.stroke();
+    c.strokeStyle = mixHex(body[1], "#000000", 0.3); c.lineWidth = 0.6;
+    for (let k = 1; k <= 3; k++) { const u = k / 4, sx = ex + (tx - ex) * u, sy = sd * ((4.6 - strike * 2) + ((1.6 - strike * 0.6) - (4.6 - strike * 2)) * u); c.beginPath(); c.moveTo(sx, sy); c.lineTo(sx - 0.6, sy - sd * 1.2); c.stroke(); }
+    c.strokeStyle = body[1]; c.lineWidth = 1.7;
+  }
   if (anim > 0) {
     c.globalAlpha = anim / 0.32;
-    c.strokeStyle = "#d0ff80"; c.lineWidth = 3;
-    c.beginPath(); c.arc(0, 0, 22, ang - 0.9, ang + 0.9); c.stroke();
+    c.strokeStyle = "rgba(220,255,160,0.85)"; c.lineWidth = 2;
+    c.beginPath(); c.arc(0, 0, 22 + a * 1.5, -0.9, 0.9); c.stroke();
     c.globalAlpha = 1;
   }
   c.restore();
-  void a; void b;
+}
+
+function drawPredMite(c: CanvasRenderingContext2D, x: number, y: number, h: number, col: string): void {
+  c.save(); c.translate(x, y); c.rotate(h);
+  c.strokeStyle = "rgba(120,40,10,0.8)"; c.lineWidth = 0.4;
+  for (const sd of [-1, 1]) for (let k = 0; k < 4; k++) { const lx = 1.4 - k * 0.9; c.beginPath(); c.moveTo(lx, 0); c.lineTo(lx + (k < 2 ? 0.8 : -0.8), sd * 2.6); c.stroke(); }
+  c.beginPath(); c.ellipse(0, 0, 1.9, 1.4, 0, 0, Math.PI * 2); c.fillStyle = col; c.fill();
+  c.fillStyle = "rgba(255,240,220,0.6)"; c.beginPath(); c.arc(-0.4, -0.5, 0.45, 0, Math.PI * 2); c.fill();
+  c.restore();
 }
 
 function drawPredatoryTower(c: CanvasRenderingContext2D, a: number, b: number, t: number): void {
-  shadowBlob(c, 0, 12, 13, 6, 0.26);
-  c.beginPath(); rr(c, -12, -10, 24, 20, 4); fillStroke(c, "#8a5a2a", 2.6);
-  c.beginPath(); rr(c, -9, -7, 18, 12, 3); fillStroke(c, "#c49050", 2);
-  for (let i = 0; i < 3; i++) {
-    const ax = Math.cos(t * 3 + i * 2) * 5, ay = Math.sin(t * 4 + i) * 3;
-    disc(c, ax, ay, 2.6, "#5a3020", 1.4);
-    disc(c, ax + 1.4, ay - 0.6, 0.8, "#fff", 0);
+  castShadow(c, 5, 10, 15, 8, 0.34);
+  c.fillStyle = "#7a5228"; c.beginPath(); rr(c, -12, 2, 24, 9, 2); c.fill();
+  c.beginPath(); rr(c, -12, -11, 24, 17, 3); c.fillStyle = goldGrad(c, -2, -4, 16, "#e0bc86", "#8a6030"); c.fill();
+  c.strokeStyle = "rgba(60,36,12,0.55)"; c.lineWidth = 1; c.stroke();
+  c.fillStyle = "rgba(255,252,240,0.9)"; c.fillRect(-9, 4, 18, 4.5);
+  c.fillStyle = "rgba(60,80,40,0.7)"; for (let k = 0; k < 4; k++) c.fillRect(-7 + k * 4, 5.5, 2.6, 0.7);
+  c.fillStyle = "#3a2410";
+  for (let k = 0; k < 6; k++) { c.beginPath(); c.arc(-7 + (k % 3) * 7, -7 + Math.floor(k / 3) * 7, 1, 0, Math.PI * 2); c.fill(); }
+  if (a >= 2) {
+    c.save(); c.translate(14, -4); c.rotate(0.2 + Math.sin(t * 1.4) * 0.06);
+    c.beginPath(); rr(c, -3, -5, 6, 10, 1.5); c.fillStyle = goldGrad(c, -1, -2, 7, "#f4ecd8", "#b0a080"); c.fill();
+    c.restore();
   }
-  void a; void b;
+  const n = 3 + Math.min(3, a);
+  const col = b >= 1 ? "#e0502a" : "#e8783a";
+  for (let i = 0; i < n; i++) {
+    const p = t * (0.8 + i * 0.07) + i * 2.1;
+    const x = Math.cos(p) * 8 + Math.sin(p * 1.9 + i) * 2, y = Math.sin(p * 1.2 + i * 1.3) * 5 - 2;
+    const dx = -Math.sin(p) * 8 + Math.cos(p * 1.9 + i) * 3.8, dy = Math.cos(p * 1.2 + i * 1.3) * 6;
+    drawPredMite(c, x, y, Math.atan2(dy, dx), col);
+  }
 }
 
 function drawUvTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number): void {
-  shadowBlob(c, 0, 12, 12, 6, 0.24);
-  c.beginPath(); rr(c, -6, -4, 12, 16, 3); fillStroke(c, "#3a2a68", 2.4);
-  const glow = 6 + Math.sin(t * 6) * 1.5 + (anim > 0 ? 4 : 0);
-  disc(c, 0, -8, glow, "#b8a0ff", 2);
-  disc(c, 0, -8, 4, "#f0e8ff", 1.5);
-  void a; void b;
+  castShadow(c, 6, 10, 12, 7, 0.34);
+  c.beginPath(); c.ellipse(0, 8, 6, 3.4, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, -1, 7, 7, "#9aa0a8", "#2a2e34"); c.fill();
+  const pole = c.createLinearGradient(-2, 0, 2, 0); pole.addColorStop(0, "#c8ccd4"); pole.addColorStop(1, "#4a4e56");
+  c.fillStyle = pole; c.fillRect(-1.6, -12, 3.2, 20);
+  const pul = 0.75 + 0.25 * Math.sin(t * 6) + (anim > 0 ? 0.35 : 0);
+  c.save();
+  c.globalCompositeOperation = "lighter";
+  const gr = 15 + a * 3;
+  const glow = c.createRadialGradient(0, -15, 2, 0, -15, gr);
+  glow.addColorStop(0, "rgba(180,150,255," + (0.5 * pul).toFixed(3) + ")"); glow.addColorStop(1, "rgba(120,90,255,0)");
+  c.fillStyle = glow; c.fillRect(-gr, -15 - gr, gr * 2, gr * 2);
+  c.restore();
+  c.beginPath(); rr(c, -10, -21, 20, 9, 3); c.fillStyle = goldGrad(c, -3, -19, 12, "#5a4a8a", "#1a1430"); c.fill();
+  const tubes = b >= 3 ? 2 : 1;
+  for (let k = 0; k < tubes; k++) {
+    const ty = tubes === 2 ? -18.6 + k * 3 : -17.2;
+    c.beginPath(); rr(c, -8, ty - 1.4, 16, 2.8, 1.4); c.fillStyle = "rgba(236,228,255," + Math.min(1, 0.7 + pul * 0.3).toFixed(3) + ")"; c.fill();
+  }
+  if (a >= 2) { c.beginPath(); c.arc(0, -23, 1.4, 0, Math.PI * 2); c.fillStyle = Math.sin(t * 4) > 0 ? "#ff5040" : "#6a1810"; c.fill(); }
 }
 
 function drawDusterTower(c: CanvasRenderingContext2D, a: number, b: number, t: number): void {
-  shadowBlob(c, 0, 12, 16, 7, 0.26);
-  disc(c, 0, 2, 14, "#6a90c0", 2.6);
-  disc(c, 0, 2, 8, "#d0e4f8", 2);
-  // windsock
-  const w = Math.sin(t * 3) * 0.4;
-  c.save(); c.rotate(-0.4 + w);
-  c.beginPath(); c.moveTo(6, -10); c.lineTo(22, -14); c.lineTo(22, -4); c.lineTo(6, -8); c.closePath();
-  fillStroke(c, "#f0c030", 2);
+  castShadow(c, 4, 8, 17, 9, 0.24);
+  c.beginPath(); c.ellipse(0, 3, 16, 10, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, -3, 1, 17, "#cdb27c", "#7e6234"); c.fill();
+  c.strokeStyle = "rgba(255,255,240,0.55)"; c.lineWidth = 1.6; c.setLineDash([3, 2.5]);
+  c.beginPath(); c.ellipse(0, 3, 12, 7.4, 0, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+  if (b >= 1) {
+    const drum = (dx: number, dy: number): void => {
+      c.beginPath(); c.ellipse(dx, dy, 3.6, 2.4, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, dx - 1, dy - 1, 4, "#e86048", "#7a1a10"); c.fill();
+      c.strokeStyle = "rgba(40,10,4,0.6)"; c.lineWidth = 0.6; c.beginPath(); c.ellipse(dx, dy, 2.2, 1.4, 0, 0, Math.PI * 2); c.stroke();
+    };
+    drum(9, 5); if (a >= 4 || b >= 3) drum(5, 9);
+  }
+  c.strokeStyle = "#8a8e96"; c.lineWidth = 1.6; c.beginPath(); c.moveTo(-7, 2); c.lineTo(-7, -20); c.stroke();
+  const base = -0.25 + windAt(t) * 0.25;
+  let px = -7, py = -19, w0 = 3.2;
+  for (let j = 0; j < 4; j++) {
+    const an = base + Math.sin(t * 7 - j * 1.1) * 0.1 * (j + 1);
+    const L = 4.4;
+    const nx = px + Math.cos(an) * L, ny = py + Math.sin(an) * L;
+    const w1 = w0 * 0.82;
+    const ox = -Math.sin(an), oy = Math.cos(an);
+    c.beginPath();
+    c.moveTo(px + ox * w0, py + oy * w0); c.lineTo(nx + ox * w1, ny + oy * w1); c.lineTo(nx - ox * w1, ny - oy * w1); c.lineTo(px - ox * w0, py - oy * w0); c.closePath();
+    c.fillStyle = j % 2 ? "#f4f0e8" : "#f07020"; c.fill();
+    px = nx; py = ny; w0 = w1;
+  }
+}
+
+function drawHummingbird(c: CanvasRenderingContext2D, x: number, y: number, h: number, t: number, ruby: boolean): void {
+  c.save(); c.translate(x, y); c.rotate(h);
+  const wb = 0.5 + 0.5 * Math.sin(t * 110);
+  c.fillStyle = "rgba(220,236,240," + (0.22 + 0.2 * wb).toFixed(3) + ")";
+  for (const sd of [-1, 1]) { c.beginPath(); c.ellipse(-0.5, sd * 4.4, 2.2, 5.4, sd * (0.45 + wb * 0.45), 0, Math.PI * 2); c.fill(); }
+  c.beginPath(); c.moveTo(-4.4, 0); c.lineTo(-8, -1.8); c.lineTo(-8, 1.8); c.closePath(); c.fillStyle = "#1e3a28"; c.fill();
+  c.beginPath(); c.ellipse(-0.5, 0, 4.6, 2.3, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, -1, -1, 5, "#7ae0a0", "#145a30"); c.fill();
+  c.beginPath(); c.arc(2.6, 0, 1.6, 0, Math.PI * 2); c.fillStyle = ruby ? "#e0204a" : "#eef2e4"; c.fill();
+  c.beginPath(); c.arc(3.8, 0, 1.9, 0, Math.PI * 2); c.fillStyle = "#2a7a4a"; c.fill();
+  c.fillStyle = "#0c0c0c"; c.beginPath(); c.arc(4.3, -0.9, 0.45, 0, Math.PI * 2); c.fill();
+  c.strokeStyle = "#1a1408"; c.lineWidth = 0.7; c.beginPath(); c.moveTo(5.5, 0); c.lineTo(10, 0.3); c.stroke();
   c.restore();
-  oval(c, 0, 2, 5, 3, "#f0d060", 1.6);
-  void a; void b;
+}
+
+function drawHummingbirdTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number, ang: number): void {
+  castShadow(c, 6, 10, 13, 7, 0.34);
+  c.strokeStyle = "#2a2a2a"; c.lineWidth = 1.4; c.beginPath(); c.moveTo(0, 9); c.lineTo(0, 2); c.stroke();
+  c.beginPath(); c.ellipse(0, 1, 11, 7.6, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, -2, -1, 12, "#ff7080", "#8a1020"); c.fill();
+  c.beginPath(); c.ellipse(0, 0, 6, 3.8, 0, 0, Math.PI * 2); c.fillStyle = "rgba(255,150,170,0.75)"; c.fill();
+  c.fillStyle = "rgba(255,255,255,0.55)"; c.beginPath(); c.ellipse(-2, -1.2, 2.4, 0.9, -0.3, 0, Math.PI * 2); c.fill();
+  for (let k = 0; k < 4; k++) {
+    const an = (k / 4) * Math.PI * 2 + 0.4, fx = Math.cos(an) * 8.4, fy = 1 + Math.sin(an) * 5.6;
+    for (let p = 0; p < 5; p++) { const pa = p * 1.256; c.beginPath(); c.arc(fx + Math.cos(pa) * 1.1, fy + Math.sin(pa) * 1.1, 0.9, 0, Math.PI * 2); c.fillStyle = "#ffd840"; c.fill(); }
+    c.beginPath(); c.arc(fx, fy, 0.6, 0, Math.PI * 2); c.fillStyle = "#c86010"; c.fill();
+  }
+  const birds = 1 + (a >= 2 ? 1 : 0) + (a >= 3 ? 1 : 0);
+  for (let i = 0; i < birds; i++) {
+    const home = i * 2.1 + 0.4;
+    let x = Math.cos(home) * 14 + Math.sin(t * 1.7 + i) * 1.5;
+    let y = Math.sin(home) * 9 - 5 + Math.sin(t * 2.9 + i * 1.3) * 1.2;
+    let head = Math.atan2(-y, -x);
+    if (anim > 0 && i === 0) {
+      const dart = Math.sin(Math.PI * (anim / 0.32)) * 16;
+      x += Math.cos(ang) * dart; y += Math.sin(ang) * dart; head = ang;
+    }
+    drawHummingbird(c, x, y, head, t + i * 0.37, b >= 4);
+  }
+}
+
+function drawGarlicTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number): void {
+  castShadow(c, 6, 10, 15, 8, 0.38);
+  const bulb = (bx: number, by: number, s: number): void => {
+    c.beginPath(); c.moveTo(bx, by - s * 1.5); c.quadraticCurveTo(bx + s * 1.3, by - s * 0.2, bx, by + s * 0.9); c.quadraticCurveTo(bx - s * 1.3, by - s * 0.2, bx, by - s * 1.5);
+    c.fillStyle = goldGrad(c, bx - s * 0.4, by - s * 0.4, s * 1.5, "#fffaf2", "#d8c0c8"); c.fill();
+    c.strokeStyle = "rgba(150,110,120,0.55)"; c.lineWidth = 0.5;
+    c.beginPath(); c.moveTo(bx, by - s * 1.3); c.lineTo(bx, by + s * 0.8); c.moveTo(bx - s * 0.5, by - s * 0.6); c.quadraticCurveTo(bx - s * 0.6, by, bx - s * 0.2, by + s * 0.7); c.stroke();
+  };
+  bulb(-11, 7, 3.2); bulb(11, 8, 2.8); if (b >= 2) bulb(-3, 12, 2.6);
+  c.beginPath(); c.ellipse(0, 2, 11, 9, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, -3, -1, 13, "#6a6a66", "#141414"); c.fill();
+  c.beginPath(); c.ellipse(0, -3, 9, 3.4, 0, 0, Math.PI * 2); c.fillStyle = "#2a2a28"; c.fill();
+  const ch = c.createLinearGradient(-3, 0, 3, 0); ch.addColorStop(0, "#8a8a86"); ch.addColorStop(1, "#262624");
+  c.fillStyle = ch; c.fillRect(-2.6, -16, 5.2, 13);
+  c.fillStyle = "#1a1a18"; c.fillRect(-3.6, -17.5, 7.2, 2.2);
+  const fl = 0.6 + 0.4 * Math.sin(t * 13) * Math.sin(t * 7.3);
+  c.save(); c.globalCompositeOperation = "lighter";
+  const eg = c.createRadialGradient(0, -17, 0.5, 0, -17, 5);
+  eg.addColorStop(0, "rgba(255,170,60," + (0.55 * fl).toFixed(3) + ")"); eg.addColorStop(1, "rgba(255,120,20,0)");
+  c.fillStyle = eg; c.fillRect(-5, -22, 10, 10);
+  c.restore();
+  const N = SETTINGS.hd ? 7 : 4;
+  const tint = b >= 1 ? "205,220,165" : "220,215,205";
+  for (let j = 0; j < N; j++) {
+    const life = ((t * 0.32 + j / N) % 1);
+    const rise = life * (28 + a * 4);
+    const drift = windAt(t) * life * 10 + Math.sin(t * 0.8 + j * 2) * 2;
+    const r = 3 + life * 8 * (1 + a * 0.15);
+    c.fillStyle = "rgba(" + tint + "," + ((1 - life) * 0.32 * (anim > 0 ? 1.5 : 1)).toFixed(3) + ")";
+    c.beginPath(); c.arc(drift, -18 - rise, r, 0, Math.PI * 2); c.fill();
+  }
 }
 
 function drawTowerSprite(c: CanvasRenderingContext2D, kind: TowerId, a: number, b: number, t = 0, anim = 0, ang = 0): void {
@@ -1571,6 +2109,8 @@ function drawTowerSprite(c: CanvasRenderingContext2D, kind: TowerId, a: number, 
   else if (kind === "predatory") drawPredatoryTower(c, a, b, t);
   else if (kind === "uv") drawUvTower(c, a, b, t, anim);
   else if (kind === "duster") drawDusterTower(c, a, b, t);
+  else if (kind === "hummingbird") drawHummingbirdTower(c, a, b, t, anim, ang);
+  else if (kind === "garlic") drawGarlicTower(c, a, b, t, anim);
 }
 
 function drawPlane(c: CanvasRenderingContext2D, p: Plane): void {
@@ -1583,22 +2123,24 @@ function drawPlane(c: CanvasRenderingContext2D, p: Plane): void {
   c.restore();
   c.save();
   c.translate(p.x, p.y);
-  c.rotate(p.ang);
+  c.rotate(p.ang + Math.sin(p.x * 0.025) * 0.05);
   // top-down cartoon biplane
   oval(c, 0, 0, 22, 7, "#f0d24a", 2.4);
   c.beginPath(); rr(c, -6, -16, 12, 32, 3); fillStroke(c, "#e8c040", 2.2);
   c.beginPath(); rr(c, 8, -5, 14, 10, 2); fillStroke(c, "#d43c28", 2);
   disc(c, -16, 0, 5, "#c0d8e8", 2);
   disc(c, 2, 0, 3, "#7ad4f0", 1.5);
+  c.fillStyle = "rgba(230,230,230,0.4)";
+  c.beginPath(); c.ellipse(24, 0, 1.6, 9 + Math.sin(p.x * 0.9) * 0.8, 0, 0, Math.PI * 2); c.fill();
   c.restore();
 }
 
 type FarmAct = "idle" | "talk" | "hat" | "sip" | "mean";
 function drawFarmhand(c: CanvasRenderingContext2D, who: "john" | "joe", t: number, act: FarmAct = "idle"): void {
   if (who === "john") { drawJohnWorld(c, t, act); return; }
-  const bob = Math.sin(t * 2.4) * 1.6;
-  c.save(); c.translate(0, bob); c.scale(1.5, 1.5);
-  shadowBlob(c, 0, 14, 12, 6, 0.28);
+  c.save(); c.scale(1.5, 1.5);
+  castShadow(c, 3, 15, 13, 6, 0.4);
+  c.translate(0, 14); c.scale(1, 1 + Math.sin(t * 2.0) * 0.014); c.rotate(Math.sin(t * 0.6) * 0.02); c.translate(0, -14);
   oval(c, 0, 6, 11, 9, "#6a8a3a", 2.4);
   disc(c, 0, -2, 8.5, "#e8b888", 2.2);
   const tip = act === "hat" ? -10 - Math.sin(t * 6) * 2 : 0;
@@ -2090,7 +2632,9 @@ function drawJohnWorld(c: CanvasRenderingContext2D, t: number, act: FarmAct = "i
   c.save();
   c.translate(0, bob);
   c.scale(1.22, 1.22);
-  shadowBlob(c, 0, 16, 11, 5, 0.32);
+  castShadow(c, 3, 17, 12, 5, 0.44);
+  const breath = 1 + Math.sin(t * 1.9) * 0.012;
+  c.translate(0, 16); c.scale(1 + Math.sin(t * 0.7) * 0.004, breath); c.rotate(Math.sin(t * 0.45) * 0.015); c.translate(0, -16);
   // boots
   const boot = c.createLinearGradient(0, 10, 0, 18);
   boot.addColorStop(0, "#4a2e18"); boot.addColorStop(1, "#1a1008");
@@ -2303,6 +2847,7 @@ function ensureSprites(force = false): void {
     fc.scale(scale, scale);
     drawFarmBg(fc);
     drawCropLayer(fc, 1);
+    if (hd) drawSunlight(fc);
   }
   SPR.farm = farm;
   {
@@ -2315,7 +2860,8 @@ function ensureSprites(force = false): void {
     }
     SPR.pad = pad;
   }
-  for (let i = 0; i < 5; i++) {
+  // the hemp plant now has its own per-strain cache (plantFrame), so no generic plant frames here
+  for (let i = 0; i < 0; i++) {
     const p = makeC(Math.round(140 * scale), Math.round(140 * scale));
     const pc = p.getContext("2d");
     if (pc) {
@@ -2579,6 +3125,13 @@ function fireTower(s: Sim, tw: Tower, st: TStats): void {
     addFx(s, tw.x + Math.cos(ang) * 20, tw.y + Math.sin(ang) * 20, "spray", "#b6e05a", 22, 0.28, ang);
     return;
   }
+  if (tw.kind === "garlic") {
+    const tg = pickTargets(s, tw, st, st.range, st.targets);
+    if (!tg.length) { tw.cd = 0.05; return; }
+    for (const e of tg) hurtWithStats(s, tw, st, e);
+    addFx(s, tw.x, tw.y - 6, "ring", tw.b >= 1 ? "#c8d8a0" : "#d8d2c4", st.range * 0.9, 0.5);
+    return;
+  }
   if (tw.kind === "uv" && tw.a >= 4 && Math.floor(s.time * 2) % 8 === 0) {
     // sunburst occasionally — handled below as extra when firing
   }
@@ -2626,6 +3179,7 @@ function fireTower(s: Sim, tw: Tower, st: TStats): void {
     } else {
       hurtWithStats(s, tw, st, e);
       if (tw.kind === "ladybug") addFx(s, tw.x, tw.y, "bug", "#e23a2c", 10, 0.3, tw.lastAng);
+      else if (tw.kind === "hummingbird") addFx(s, e.x, e.y, "spark", "#f0e0ff", 6, 0.16);
     }
   }
 }
@@ -2774,6 +3328,7 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   if (e.slowT <= 0) { e.slow = 0; e.slowT = 0; }
   e.stun -= dt;
   let spd = e.spd * (1 - clamp(e.slow, 0, 0.85));
+  if (s.crops.length) spd *= lavMul(s, e);
   if (e.stun > 0) spd = 0;
   e.dist += spd * dt;
   posEnemy(e);
@@ -2790,7 +3345,7 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
 }
 
 function startWave(s: Sim): boolean {
-  if (s.waving || s.screen !== "play" || s.over || s.cut) return false;
+  if (s.waving || s.screen !== "play" || s.over || s.cut || s.planting || !s.strain) return false;
   const groups = waveGroups(s.wave);
   s.spawnQ = [];
   for (const g of groups) {
@@ -2821,8 +3376,9 @@ function endWave(s: Sim): void {
   s.waving = false;
   s.spawnQ = [];
   const bonus = 50 + s.wave * 5;
-  s.cash += bonus;
-  addFloat(s, WW * 0.5, 80, `Wave ${s.wave} cleared  +$${bonus}`, "#7bc96f");
+  const clover = s.crops.filter((c) => c.kind === "clover").length * CLOVER_BONUS;
+  s.cash += bonus + clover;
+  addFloat(s, WW * 0.5, 80, `Wave ${s.wave} cleared  +$${bonus}${clover ? `  (+$${clover} clover)` : ""}`, "#7bc96f");
   if (s.wave === MAX_WAVE && !s.won40) {
     s.won40 = true;
     s.revealed = true;
@@ -2934,7 +3490,7 @@ function stepOnce(s: Sim, t: number): void {
     const st = statsFor(tw.kind, tw.a, tw.b);
     if (tw.anim) tw.anim = Math.max(0, (tw.anim || 0) - t);
     if (tw.kind === "sticky") { updateSticky(s, tw, st, t); continue; }
-    tw.cd -= t;
+    tw.cd -= s.crops.length ? t * sunMul(s, tw) : t;
     if (tw.cd <= 0) {
       fireTower(s, tw, st);
       if (tw.cd <= 0) tw.cd = st.rof;
@@ -2968,6 +3524,7 @@ function confirmPendingPlace(s: Sim): Tower | null {
 function placeTower(s: Sim, kind: TowerId, x: number, y: number): Tower | null {
   if (!canPlaceAt(s, kind, x, y)) return null;
   const def = TDEF[kind];
+  if (def.strain && def.strain !== s.strain) return null;
   const free = isFreeStarter(s, kind);
   if (!free && s.cash < def.cost) return null;
   const st = statsFor(kind, 0, 0);
@@ -3015,6 +3572,7 @@ function freshSim(): Sim {
     selected: null, placing: null, pendingPlace: null, hover: null, john: null, intro: true, won40: false, time: 0, uid: 1,
     seen: [], dirty: false, over: false, pendingEnd: 0, shake: 0,
     revealed: false, joeHere: true, johnHere: true, freeUsed: false, cut: null,
+    strain: null, crops: [], planting: true, placingCrop: null,
   };
   say(s, JOHN_INTRO, true, 99, "john", "intro");
   return s;
@@ -3047,6 +3605,17 @@ function applySave(d: SaveData): Sim {
   s.cut = null;
   if (d.freeUsed !== undefined) s.freeUsed = !!d.freeUsed;
   else s.freeUsed = d.towers.length > 0 || d.cash > 0 || d.wave > 1;
+  // Saves from before strains/crops: no strain (the game asks for one), no planting phase.
+  s.strain = d.strain === "sativa" || d.strain === "indica" ? d.strain : null;
+  s.crops = [];
+  if (Array.isArray(d.crops)) {
+    for (const c of d.crops) {
+      if (!c || CIDS.indexOf(c.kind) < 0 || typeof c.x !== "number" || typeof c.y !== "number") continue;
+      if (s.crops.length >= MAX_CROPS) break;
+      s.crops.push({ id: nid(s), kind: c.kind, x: c.x, y: c.y, born: -99 });
+    }
+  }
+  s.planting = d.planting === true && s.wave === 1;
   s.speed = d.speed === 2 || d.speed === 4 || d.speed === 1 ? normSpeed(d.speed) : SETTINGS.speed;
   setSpeedPref(s.speed);
   s.screen = "play";
@@ -3062,6 +3631,8 @@ function drawRange(c: CanvasRenderingContext2D, x: number, y: number, r: number,
   c.lineWidth = 2; c.stroke();
 }
 
+let REND_T = 0;
+const REND_ANG = new Map<number, number>();
 function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: number, dpr: number, fit: "contain" | "cover" = "contain"): { scale: number; ox: number; oy: number } {
   ensureSprites();
   const scale = (fit === "cover" ? Math.max(cssW / WW, cssH / WH) : Math.min(cssW / WW, cssH / WH));
@@ -3129,15 +3700,39 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
     }
     c.imageSmoothingEnabled = false;
   }
-  // plant
+  // plant: a still pot, foliage that grows over the campaign and sways from its base in the wind
   const wilt = 1 - clamp(s.lives / Math.max(1, s.maxLives), 0, 1);
-  const pfr = (SPR_PRESENT ? SPR_PRESENT.plant : SPR.plant)[clamp(Math.floor(wilt * 4.999), 0, 4)];
+  const pfr = plantFrame(s.strain, wilt, scale, dpr);
+  const grow = 0.82 + 0.18 * clamp((s.wave - 1) / 20, 0, 1);
+  const sway = (Math.sin(s.time * 1.1) * 0.05 + windAt(s.time, PLANT.x) * 0.035) * (1 - wilt * 0.45);
   c.save();
   c.translate(PLANT.x, PLANT.y);
-  c.rotate(Math.sin(s.time * 1.6) * 0.14 * (1 - wilt * 0.45));
-  if (pfr) c.drawImage(pfr, -70, -70, 140, 140);
-  else drawPlant(c, wilt, s.time);
+  drawPlantPot(c, wilt);
+  c.translate(0, 6);
+  c.transform(1, 0, -sway, 1, 0, 0);
+  c.scale(grow, grow);
+  if (pfr) {
+    const sm = c.imageSmoothingEnabled;
+    c.imageSmoothingEnabled = true;
+    c.drawImage(pfr, -70, -90, 140, 140);
+    c.imageSmoothingEnabled = sm;
+  } else { c.translate(0, -6); drawPlant(c, wilt, s.time, s.strain, false); }
   c.restore();
+  // crops planted before wave 1
+  for (const cr of s.crops) {
+    c.save(); c.translate(cr.x, cr.y);
+    if (s.planting && CROPS[cr.kind].r) { c.setLineDash([5, 5]); c.strokeStyle = "rgba(255,240,180,0.45)"; c.lineWidth = 1.5; c.beginPath(); c.arc(0, 0, CROPS[cr.kind].r, 0, Math.PI * 2); c.stroke(); c.setLineDash([]); }
+    c.scale(1.3, 1.3);
+    drawCrop(c, cr.kind, s.time + cr.id, clamp((s.time - cr.born) / 2.5, 0, 1));
+    c.restore();
+  }
+  if (s.planting && s.placingCrop && s.hover) {
+    const ok = canPlantAt(s, s.placingCrop, s.hover.x, s.hover.y) && s.crops.length < MAX_CROPS;
+    drawRange(c, s.hover.x, s.hover.y, CROPS[s.placingCrop].r || 22, ok);
+    c.globalAlpha = ok ? 0.85 : 0.45;
+    c.save(); c.translate(s.hover.x, s.hover.y); c.scale(1.3, 1.3); drawCrop(c, s.placingCrop, s.time, 1); c.restore();
+    c.globalAlpha = 1;
+  }
   // hired help
   if (s.johnHere && !(s.revealed && s.waving && s.wave >= 40)) {
     c.save(); c.translate(JOHN_SPOT.x, JOHN_SPOT.y); drawFarmhand(c, "john", s.time, actFor("john", s)); c.restore();
@@ -3153,13 +3748,23 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
     c.beginPath(); c.arc(tw.x, tw.y, st.range, 0, Math.PI * 2);
     c.fillStyle = "rgba(140,120,255,0.05)"; c.fill();
   }
+  const rdt = clamp(s.time - REND_T, 0, 0.1);
+  REND_T = s.time;
+  if (REND_ANG.size > s.towers.length * 2 + 24) REND_ANG.clear();
   for (const tw of s.towers) {
     c.save();
-    const bob = Math.sin(s.time * 3.2 + tw.x * 0.04) * 1.4;
     const punch = tw.anim || 0;
-    c.translate(tw.x, tw.y + bob);
-    if (punch > 0) c.scale(1 + punch * 0.12, 1 - punch * 0.08);
-    drawTowerSprite(c, tw.kind, tw.a, tw.b, s.time, punch, tw.lastAng);
+    // turn toward the target with easing instead of snapping
+    let ra = REND_ANG.get(tw.id);
+    if (ra === undefined) ra = tw.lastAng;
+    let dA = tw.lastAng - ra;
+    while (dA > Math.PI) dA -= Math.PI * 2;
+    while (dA < -Math.PI) dA += Math.PI * 2;
+    ra += dA * (1 - Math.exp(-rdt * 16));
+    REND_ANG.set(tw.id, ra);
+    c.translate(tw.x, tw.y);
+    if (punch > 0) { const k = Math.sin(Math.PI * (punch / 0.32)) * 0.07; c.scale(1 + k, 1 - k * 0.7); }
+    drawTowerSprite(c, tw.kind, tw.a, tw.b, s.time, punch, ra);
     c.restore();
     if (s.selected === tw.id) drawRange(c, tw.x, tw.y, statsFor(tw.kind, tw.a, tw.b).range, true);
   }
@@ -3237,8 +3842,8 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
       c.restore();
     } else if (f.kind === "bug") {
       const ang = f.ang ?? 0;
-      const d = k * 28;
-      disc(c, f.x + Math.cos(ang) * d, f.y + Math.sin(ang) * d, 5, "#e23a2c", 2);
+      const d = easeOutCubic(k) * 28;
+      drawLadybug(c, f.x + Math.cos(ang) * d, f.y + Math.sin(ang) * d - Math.sin(Math.PI * k) * 6, 4.6, ang, 1, s.time);
     } else {
       c.fillStyle = f.c; c.fillRect(f.x - 1, f.y - 1, 2, 2);
     }
@@ -3266,17 +3871,35 @@ function worldFromEvent(el: HTMLCanvasElement, ev: { clientX: number; clientY: n
 }
 
 /* ---------- React app ---------- */
+function CropIcon({ kind }: { kind: CropId }): JSX.Element {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const el = ref.current; if (!el) return;
+    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+    el.width = 40 * dpr; el.height = 36 * dpr;
+    const c = el.getContext("2d"); if (!c) return;
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, 40, 36);
+    c.translate(20, 24);
+    c.scale(0.95, 0.95);
+    drawCrop(c, kind, 0, 1);
+  }, [kind]);
+  return <canvas ref={ref} style={{ width: 40, height: 36, flex: "0 0 auto" }} />;
+}
+
 type Hud = {
   screen: Screen; cash: number; lives: number; maxLives: number; wave: number; waving: boolean; speed: number;
   placing: TowerId | null; pendingPlace: PendingPlace | null; selected: number | null; john: JohnMsg | null; intro: boolean; won40: boolean;
   over: boolean; toast: string; startBanner: string; exitAsk: boolean; exitScreen: boolean; saveOpen: boolean; confirmNew: boolean; confirmRestart: boolean; hasSave: boolean;
   codeMsg: string; showingHelp: boolean; freeUsed: boolean; cut: Cutscene | null; hd: boolean;
+  strain: Strain | null; planting: boolean; crops: number; placingCrop: CropId | null;
 };
 
 const INIT_HUD: Hud = {
   screen: "title", cash: 0, lives: 0, maxLives: START_LIVES, wave: 1, waving: false, speed: 1,
   placing: null, pendingPlace: null, selected: null, john: null, intro: false, won40: false, over: false, toast: "", startBanner: "",
   exitAsk: false, exitScreen: false, saveOpen: false, confirmNew: false, confirmRestart: false, hasSave: false, codeMsg: "", showingHelp: false, freeUsed: false, cut: null, hd: SETTINGS.hd,
+  strain: null, planting: false, crops: 0, placingCrop: null,
 };
 
 function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
@@ -3287,6 +3910,7 @@ function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
     screen: extra.showingHelp ? "help" : s.screen, cash: s.cash, lives: s.lives, maxLives: s.maxLives, wave: s.wave, waving: s.waving,
     speed: s.speed, placing: s.placing, pendingPlace: s.pendingPlace, selected: s.selected, john: s.john, intro: s.intro, won40: s.won40, over: s.over,
     showingHelp: extra.showingHelp === true, freeUsed: s.freeUsed, cut: s.cut,
+    strain: s.strain, planting: s.planting, crops: s.crops.length, placingCrop: s.placingCrop,
   };
 }
 
@@ -3413,9 +4037,9 @@ export default function CowboyJohnsCropDefense() {
         const h = hudRef.current;
         const hp = h.pendingPlace, sp = s.pendingPlace;
         const pendingChanged = (!hp && !!sp) || (!!hp && !sp) || (!!hp && !!sp && (hp.kind !== sp.kind || hp.drag !== sp.drag || hp.x !== sp.x || hp.y !== sp.y));
-        const need = h.cash !== s.cash || h.lives !== s.lives || h.wave !== s.wave || h.waving !== s.waving || h.screen !== s.screen || h.selected !== s.selected || h.placing !== s.placing || pendingChanged || (h.john?.text !== s.john?.text) || h.speed !== s.speed || h.freeUsed !== s.freeUsed || (h.cut?.phase !== s.cut?.phase);
+        const need = h.cash !== s.cash || h.lives !== s.lives || h.wave !== s.wave || h.waving !== s.waving || h.screen !== s.screen || h.selected !== s.selected || h.placing !== s.placing || pendingChanged || (h.john?.text !== s.john?.text) || h.speed !== s.speed || h.freeUsed !== s.freeUsed || (h.cut?.phase !== s.cut?.phase) || h.strain !== s.strain || h.planting !== s.planting || h.crops !== s.crops.length || h.placingCrop !== s.placingCrop;
         if (need) {
-          const urgent = h.screen !== s.screen || h.selected !== s.selected || h.placing !== s.placing || pendingChanged || h.waving !== s.waving || (h.john?.text !== s.john?.text);
+          const urgent = h.screen !== s.screen || h.selected !== s.selected || h.placing !== s.placing || pendingChanged || h.waving !== s.waving || (h.john?.text !== s.john?.text) || h.strain !== s.strain || h.planting !== s.planting || h.crops !== s.crops.length || h.placingCrop !== s.placingCrop;
           const nowB = now;
           if (urgent || nowB - ((window as unknown as { __cjcdBump?: number }).__cjcdBump ?? 0) > 120) {
             (window as unknown as { __cjcdBump?: number }).__cjcdBump = nowB;
@@ -3536,6 +4160,7 @@ export default function CowboyJohnsCropDefense() {
     if (!s || !el || s.screen === "title" || s.screen === "help") return;
     if (s.screen === "paused" || s.screen === "victory" || s.screen === "defeat") return;
     if (s.john?.modal) return;
+    if (!s.strain && !s.cut) return;
     ev.preventDefault();
     const p = worldFromEvent(el, ev, view.current);
     if (kind === "move" || kind === "down") s.hover = p;
@@ -3567,7 +4192,18 @@ export default function CowboyJohnsCropDefense() {
       }
       return;
     }
-    if (kind !== "up") { if (kind === "move" && s.placing) bump(); return; }
+    if (kind !== "up") { if (kind === "move" && (s.placing || s.placingCrop)) bump(); return; }
+    if (s.planting && s.placingCrop) {
+      const ck = s.placingCrop;
+      if (!plantCrop(s, ck, p.x, p.y)) toast(s.crops.length >= MAX_CROPS ? "Your two plots are planted." : "Can't plant that there.");
+      else toast(`Planted ${CROPS[ck].short}.`);
+      bump();
+      return;
+    }
+    if (s.planting && !s.placing) {
+      const dug = digCrop(s, p.x, p.y);
+      if (dug) { toast(`Dug up the ${dug.short}.`); bump(); return; }
+    }
     if (s.placing) {
       if (!canPlaceAt(s, s.placing, p.x, p.y)) { toast("Can't plant that there."); bump(); return; }
       if (!isFreeStarter(s, s.placing) && s.cash < TDEF[s.placing].cost) { toast("Not enough cash."); bump(); return; }
@@ -3633,7 +4269,8 @@ export default function CowboyJohnsCropDefense() {
         if (e.key === " " || e.key === "Enter") { s.john = null; s.intro = false; bump(); e.preventDefault(); }
         return;
       }
-      if (e.key === " " || e.code === "Space") { e.preventDefault(); if (!s.waving) { startWave(s); bump(); } return; }
+      if (!s.strain) return;
+      if (e.key === " " || e.code === "Space") { e.preventDefault(); if (s.planting) { finishPlanting(s); bump(); } else if (!s.waving) { startWave(s); bump(); } return; }
       if (e.key === "f" || e.key === "F") { s.speed = setSpeedPref(cycleSpeed(s.speed)); persist(s); bump(); return; }
       if (e.key === "x" || e.key === "X" || e.key === "Sell" || e.key === "s" && e.shiftKey) {
         const tw = s.towers.find((t) => t.id === s.selected);
@@ -3656,9 +4293,11 @@ export default function CowboyJohnsCropDefense() {
         return;
       }
       const num = e.key;
-      const idx = "12345678".indexOf(num);
-      if (idx >= 0) {
-        const id = TIDS[idx];
+      const idx = "123456789".indexOf(num);
+      const vis = towersFor(s.strain);
+      if (idx >= 0 && idx < vis.length) {
+        const id = vis[idx].id;
+        s.placingCrop = null;
         if (s.pendingPlace) cancelPendingPlace(s);
         s.placing = s.placing === id ? null : id;
         s.selected = null;
@@ -3692,12 +4331,17 @@ export default function CowboyJohnsCropDefense() {
       setWave: (n: number) => void;
       skipCut: () => void;
       playBetrayal: (phase?: number) => void;
+      pickStrain: (st: string) => boolean;
+      plantCrop: (kind: string, x: number, y: number) => string;
+      finishPlanting: () => boolean;
+      digAt: (x: number, y: number) => boolean;
+      encodeLegacy: (d: SaveData) => string;
     };
     const api: Api = {
       get: () => {
         const s = sim.current;
         if (!s) return { screen: hudRef.current.screen, hasSave: !!loadSaved() };
-        return { screen: s.screen, cash: s.cash, lives: s.lives, wave: s.wave, waving: s.waving, towers: s.towers.length, enemies: s.enemies.length, speed: s.speed, selected: s.selected, placing: s.placing, pending: s.pendingPlace ? { kind: s.pendingPlace.kind, x: s.pendingPlace.x, y: s.pendingPlace.y, drag: s.pendingPlace.drag } : null, spent: s.towers.map((t) => t.spent), won40: s.won40, intro: !!s.john?.modal, freeUsed: s.freeUsed, cut: s.cut ? s.cut.phase : null, revealed: s.revealed, who: s.john?.who ?? null, beat: s.john?.beat ?? null };
+        return { screen: s.screen, cash: s.cash, lives: s.lives, wave: s.wave, waving: s.waving, towers: s.towers.length, enemies: s.enemies.length, speed: s.speed, selected: s.selected, placing: s.placing, pending: s.pendingPlace ? { kind: s.pendingPlace.kind, x: s.pendingPlace.x, y: s.pendingPlace.y, drag: s.pendingPlace.drag } : null, spent: s.towers.map((t) => t.spent), won40: s.won40, intro: !!s.john?.modal, freeUsed: s.freeUsed, cut: s.cut ? s.cut.phase : null, revealed: s.revealed, who: s.john?.who ?? null, beat: s.john?.beat ?? null, strain: s.strain, planting: s.planting, crops: s.crops.length, strainTower: s.strain ? STRAINS[s.strain].tower : null };
       },
       cash: (n: number) => { const s = sim.current; if (s) { s.cash = n; bump(); } },
       lives: (n: number) => { const s = sim.current; if (s) { s.lives = n; bump(); } },
@@ -3726,7 +4370,12 @@ export default function CowboyJohnsCropDefense() {
       save: () => { const s = sim.current; if (!s) return ""; persist(s); return exportCodeFrom(simToSave(s)); },
       load: (code: string) => { const d = parseCode(code); if (!d) return "bad"; sim.current = applySave(d); bump(); return "ok"; },
       skipIntro: () => { const s = sim.current; if (s) { s.john = null; s.intro = false; bump(); } },
-      setWave: (n: number) => { const s = sim.current; if (!s) return; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; applyStoryAfterWave(s); bump(); },
+      pickStrain: (st: string) => { const s = sim.current; if (!s || (st !== "sativa" && st !== "indica")) return false; pickStrain(s, st); bump(); return s.strain === st; },
+      plantCrop: (kind: string, x: number, y: number) => { const s = sim.current; if (!s || CIDS.indexOf(kind as CropId) < 0) return "bad"; const ok = plantCrop(s, kind as CropId, x, y); bump(); return ok ? "ok" : "fail"; },
+      finishPlanting: () => { const s = sim.current; if (!s) return false; const ok = finishPlanting(s); bump(); return ok; },
+      digAt: (x: number, y: number) => { const s = sim.current; if (!s) return false; const ok = !!digCrop(s, x, y); bump(); return ok; },
+      encodeLegacy: (d: SaveData) => exportCodeFrom(d),
+      setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; applyStoryAfterWave(s); bump(); },
       endWave: () => { const s = sim.current; if (!s) return; s.enemies = []; s.spawnQ = []; s.planes = []; if (s.waving) endWave(s); bump(); },
       sellSelected: () => { const s = sim.current; const tw = s?.towers.find((t) => t.id === s.selected); if (s && tw) { sellTower(s, tw); bump(); } },
       upgrade: (path: 0 | 1) => { const s = sim.current; const tw = s?.towers.find((t) => t.id === s.selected); if (!s || !tw) return false; const ok = upgradeTower(s, tw, path); bump(); return ok; },
@@ -3806,13 +4455,14 @@ export default function CowboyJohnsCropDefense() {
       <button type="button" key={d.id} data-testid={`shop-${d.id}`} onClick={() => {
         const s = sim.current; if (!s || s.screen !== "play") return;
         if (s.pendingPlace) cancelPendingPlace(s);
+        s.placingCrop = null;
         s.placing = s.placing === d.id ? null : d.id; s.selected = null; bump();
       }} style={{
         width: land ? "100%" : 76, minWidth: 70, flex: land ? "0 0 auto" : "0 0 76px",
         borderRadius: 12, border: `2px solid ${on ? t.border.focus : t.border.default}`,
         background: on ? t.fill.accentSubtle : t.fill.secondary, color: t.text.primary,
         padding: 6, cursor: "pointer", textAlign: "center", fontFamily: "inherit",
-        opacity: afford ? 1 : 0.55,
+        opacity: afford ? 1 : 0.55, boxShadow: d.strain ? `inset 0 0 0 1px ${d.strain === "sativa" ? "#e0c050" : "#a890d0"}` : undefined,
       }}>
         <div style={{ height: 36, display: "flex", alignItems: "center", justifyContent: "center" }}>
           <ShopIcon kind={d.id} />
@@ -3832,7 +4482,7 @@ export default function CowboyJohnsCropDefense() {
       <div style={{ fontWeight: 800, fontSize: 16, color: hud.lives < 30 ? t.text.danger : t.text.success }} data-testid="lives">🌿 {hud.lives}/{hud.maxLives}</div>
       <div style={{ fontWeight: 700, fontSize: 14, color: t.text.secondary, flex: 1 }} data-testid="wave">Wave {hud.wave}{hud.wave > MAX_WAVE ? " · Freeplay" : ""}{hud.waving ? " · INCOMING" : ""}</div>
       {btn(hud.speed === 1 ? "1×" : hud.speed === 2 ? "2×" : "4×", () => { const s = sim.current; if (s) { s.speed = setSpeedPref(cycleSpeed(s.speed)); if (s.screen !== "defeat") persist(s); bump(); } }, { test: "speed", small: true })}
-      {btn(hud.waving ? "Wave running" : "Start Wave", () => { const s = sim.current; if (s && s.screen === "play") { startWave(s); bump(); } }, { tone: "pri", test: "start-wave", disabled: hud.waving || hud.screen !== "play" || !!hud.cut, small: true })}
+      {btn(hud.waving ? "Wave running" : hud.planting ? "Start Waves" : "Start Wave", () => { const s = sim.current; if (s && s.screen === "play") { if (s.planting) finishPlanting(s); else startWave(s); bump(); } }, { tone: "pri", test: "start-wave", disabled: hud.waving || hud.screen !== "play" || !!hud.cut || !hud.strain, small: true })}
       {btn("Menu", () => { const s = sim.current; if (hud.confirmRestart) return; if (s && (s.screen === "play" || s.screen === "paused")) { s.screen = s.screen === "paused" ? "play" : "paused"; bump(); } }, { test: "menu", small: true })}
       {btn("Restart", () => askRestart(), { tone: "danger", small: true, test: "restart" })}
     </div>
@@ -3873,7 +4523,40 @@ export default function CowboyJohnsCropDefense() {
 
   const shop = playHud && hud.screen === "play" && !hud.cut ? (
     <div data-testid="shop" style={{ display: "flex", flexDirection: land ? "column" : "row", gap: 6, overflowX: land ? "hidden" : "auto", overflowY: land ? "auto" : "hidden", maxHeight: land ? "100%" : undefined, paddingBottom: 2 }}>
-      {TOWERS.map(shopBtn)}
+      {towersFor(hud.strain).map(shopBtn)}
+    </div>
+  ) : null;
+
+  const plantPanel = playHud && hud.screen === "play" && !hud.cut && hud.planting && hud.strain ? (
+    <div data-testid="plant-panel" style={{ background: t.bg.elevated, border: `1px solid ${t.border.focus}`, borderRadius: 14, padding: 8, marginBottom: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+      <div style={{ fontWeight: 800, fontSize: 14, color: t.text.warning }} data-testid="plant-count">Plant your field · {hud.crops}/{MAX_CROPS}</div>
+      <div style={{ fontSize: 12, color: t.text.secondary, lineHeight: 1.3 }}>Pick a seed, then tap open ground. Tap a crop to dig it up.</div>
+      <div style={{ display: "flex", flexDirection: land ? "column" : "row", gap: 6 }}>
+        {cropsFor(hud.strain).map((k) => {
+          const cd = CROPS[k];
+          const on = hud.placingCrop === k;
+          const full = hud.crops >= MAX_CROPS;
+          return (
+            <button type="button" key={k} data-testid={`seed-${k}`} disabled={full} onClick={() => {
+              const s = sim.current; if (!s || !s.planting) return;
+              if (s.pendingPlace) cancelPendingPlace(s);
+              s.placing = null; s.selected = null;
+              s.placingCrop = s.placingCrop === k ? null : k; bump();
+            }} style={{
+              flex: "1 1 0", minWidth: 0, display: "flex", gap: 6, alignItems: "center", textAlign: "left",
+              borderRadius: 12, border: `2px solid ${on ? t.border.focus : t.border.default}`, background: on ? t.fill.accentSubtle : t.fill.secondary,
+              color: t.text.primary, padding: 6, cursor: full ? "default" : "pointer", fontFamily: "inherit", opacity: full ? 0.5 : 1,
+            }}>
+              <CropIcon kind={k} />
+              <span style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                <span style={{ fontSize: 12, fontWeight: 800 }}>{cd.name}</span>
+                <span style={{ fontSize: 10.5, color: t.text.secondary, lineHeight: 1.25 }}>{cd.desc}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {btn(hud.crops < MAX_CROPS ? `Start Waves (${hud.crops}/${MAX_CROPS} planted)` : "Start Waves", () => { const s = sim.current; if (s) { finishPlanting(s); bump(); } }, { tone: "pri", test: "start-waves" })}
     </div>
   ) : null;
 
@@ -3976,6 +4659,30 @@ export default function CowboyJohnsCropDefense() {
         </Modal>
       );
     }
+    if (playHud && hud.screen === "play" && !hud.strain && !hud.cut) {
+      const card = (st: Strain): JSX.Element => {
+        const d = STRAINS[st];
+        const tw = TDEF[d.tower], cr = CROPS[d.crop];
+        return (
+          <button type="button" key={st} data-testid={`strain-${st}`} onClick={() => { const s = sim.current; if (s) { pickStrain(s, st); bump(); } }} style={{
+            flex: "1 1 0", minWidth: 0, textAlign: "left", borderRadius: 14, padding: 10, cursor: "pointer", fontFamily: "inherit",
+            border: `2px solid ${st === "sativa" ? "#c8a040" : "#8a70b8"}`, background: st === "sativa" ? "#33301a" : "#2a2238", color: "#f3e6c8",
+            display: "flex", flexDirection: "column", gap: 6,
+          }}>
+            <span style={{ fontFamily: "Georgia, serif", fontSize: 20, fontWeight: 800 }}>{d.name}</span>
+            <span style={{ fontSize: 12, color: "#c9b48a", lineHeight: 1.3 }}>{d.tag}</span>
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}><ShopIcon kind={d.tower} /><span style={{ fontSize: 12, lineHeight: 1.3 }}><b>{tw.name}</b> · ${tw.cost}<br />{tw.role.replace(/^\w+ only\. /, "")}</span></span>
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}><CropIcon kind={d.crop} /><span style={{ fontSize: 12, lineHeight: 1.3 }}><b>{cr.name}</b> crop<br />{cr.desc}</span></span>
+          </button>
+        );
+      };
+      return (
+        <Modal title="Pick your strain" test="strain-pick">
+          <div style={{ fontSize: 13, color: t.text.secondary, marginBottom: 10 }}>{hud.wave > 1 || hud.planting === false ? "This farm was started before strains existed. Pick one — it adds one tower and one crop; nothing you've built changes." : "Your pick sets what John's hemp grows into and unlocks one extra tower and one extra crop. Everything else is shared."}</div>
+          <div style={{ display: "flex", flexDirection: vp.w < 420 ? "column" : "row", gap: 8 }}>{card("sativa")}{card("indica")}</div>
+        </Modal>
+      );
+    }
     if (hud.screen === "paused") {
       return (
         <Modal title="Paused" test="paused">
@@ -4034,6 +4741,8 @@ export default function CowboyJohnsCropDefense() {
       <p>You're hired help on Cowboy John's hemp farm. Pests march the dirt path toward his plant. Place towers beside the path and don't let the crop wilt. Lives are the plant's health — it droops as it takes hits. John stops by with tips, and other hands on the farm have a routine of their own. There's no forced tutorial.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Placing</h3>
       <p>Pick a tower in the shop, then drag it onto the field. A ghost and range circle follow your pointer or finger — green is a valid spot, red is not. Release to set it down, then Confirm ✓ to plant or Cancel ✗ to put it back. You can drag a pending tower again to nudge it before you confirm. Sticky Traps must sit <b>on</b> the path; everything else sits off it. Tap a placed tower to upgrade or sell.</p>
+      <h3 style={{ color: t.text.warning, fontSize: 16 }}>Strain and planting</h3>
+      <p>A new farm starts by picking a strain. <b>Sativa</b> unlocks the Hummingbird Feeder (fast, long-reaching, hits flyers) and the Sunflower crop (nearby towers strike 6% faster). <b>Indica</b> unlocks the Garlic Smudge Pot (calming smoke that slows and stings every pest nearby) and the Lavender crop (pests near it crawl 8% slower). Before wave 1 you plant two crops on open ground — Clover Cover pays $10 per cleared wave — then press <b>Start Waves</b>.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Upgrades</h3>
       <p>Each tower has two paths of four tiers. You can take one path all the way to 4 and the other up to 2 (4/2 or 2/4). Selling refunds 100% of what you spent, including every upgrade.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Pests</h3>
@@ -4053,7 +4762,7 @@ export default function CowboyJohnsCropDefense() {
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Saving</h3>
       <p>The farm autosaves between waves on this device. Copy a save code from the menu if you want a backup or to move to another phone.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Keys</h3>
-      <p>1–8 select towers, Space starts a wave, F cycles 1× / 2× / 4×, Q / E upgrade path A / B, T cycles targeting, X or Shift+S sells, R asks to restart from wave 1, Esc pauses or backs out. The phone back button asks before leaving.</p>
+      <p>1–9 select towers, Space starts a wave, F cycles 1× / 2× / 4×, Q / E upgrade path A / B, T cycles targeting, X or Shift+S sells, R asks to restart from wave 1, Esc pauses or backs out. The phone back button asks before leaving.</p>
 
     </div>
   );
@@ -4181,6 +4890,7 @@ export default function CowboyJohnsCropDefense() {
             {!land && selPanel}
           </div>
           <div style={{ flex: land ? "0 0 168px" : "0 0 auto", display: "flex", flexDirection: "column", minHeight: 0 }}>
+            {plantPanel}
             {shop}
             {land && selPanel}
           </div>
