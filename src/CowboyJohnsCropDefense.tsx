@@ -68,6 +68,8 @@ interface Sim {
   revealed: boolean; joeHere: boolean; johnHere: boolean;
   freeUsed: boolean; cut: Cutscene | null;
   strain: Strain | null; crops: Crop[]; planting: boolean; placingCrop: CropId | null;
+  /** Crop whose reach ring is shown because the player tapped it (not saved). */
+  selCrop: number | null;
 }
 
 const WW = 1000, WH = 800, PATH_W = 44, START_CASH = 0, START_LIVES = 100, MAX_WAVE = 40, SAVE_KEY = "cjcd-save-v1", CODE_PFX = "CJ1.";
@@ -152,10 +154,10 @@ interface CropDef { id: CropId; name: string; short: string; desc: string; strai
 const CROPS: Record<CropId, CropDef> = {
   clover: { id: "clover", name: "Clover Cover", short: "Clover", desc: "+$10 every time you clear a wave.", r: 0 },
   sativaCrop: { id: "sativaCrop", name: "Sunflower", short: "Sunflower", desc: "Towers in its glow strike 6% faster.", strain: "sativa", r: 110 },
-  indicaCrop: { id: "indicaCrop", name: "Lavender", short: "Lavender", desc: "Pests passing its scent crawl 8% slower.", strain: "indica", r: 110 },
+  indicaCrop: { id: "indicaCrop", name: "Lavender", short: "Lavender", desc: "Pests passing its scent crawl 14% slower.", strain: "indica", r: 110 },
 };
 const CIDS = Object.keys(CROPS) as CropId[];
-const MAX_CROPS = 2, CLOVER_BONUS = 10, SUN_MUL = 1.06, LAV_MUL = 0.92;
+const MAX_CROPS = 2, CLOVER_BONUS = 10, SUN_MUL = 1.06, LAV_MUL = 0.86;
 const STRAINS: Record<Strain, { name: string; tag: string; tower: TowerId; crop: CropId }> = {
   sativa: { name: "Sativa", tag: "Tall, airy and energetic — speed and reach.", tower: "hummingbird", crop: "sativaCrop" },
   indica: { name: "Indica", tag: "Short, dense and calming — slow, area and staying power.", tower: "garlic", crop: "indicaCrop" },
@@ -3596,7 +3598,7 @@ function freshSim(): Sim {
     selected: null, placing: null, pendingPlace: null, hover: null, john: null, intro: true, won40: false, time: 0, uid: 1,
     seen: [], dirty: false, over: false, pendingEnd: 0, shake: 0,
     revealed: false, joeHere: true, johnHere: true, freeUsed: false, cut: null,
-    strain: null, crops: [], planting: true, placingCrop: null,
+    strain: null, crops: [], planting: true, placingCrop: null, selCrop: null,
   };
   say(s, JOHN_INTRO, true, 99, "john", "intro");
   return s;
@@ -3647,6 +3649,24 @@ function applySave(d: SaveData): Sim {
 }
 
 /* ---------- draw frame ---------- */
+/** Subtle lavender mark under a ground pest slowed by a Lavender crop: soft purple pool + a few drifting motes. */
+function drawLavSlowMark(c: CanvasRenderingContext2D, e: Enemy, t: number): void {
+  c.save();
+  c.globalAlpha = 0.38;
+  c.fillStyle = "#a878e6";
+  ellipse(c, e.x, e.y + e.r * 0.55, e.r * 1.35, e.r * 0.55);
+  c.fill();
+  c.globalAlpha = 0.7;
+  c.fillStyle = "#d8c2ff";
+  for (let i = 0; i < 3; i++) {
+    const ph = t * 1.6 + e.id * 1.3 + i * 2.1;
+    const mx = e.x + Math.cos(ph) * (e.r * 0.9);
+    const my = e.y + e.r * 0.2 - ((ph * 3) % (e.r * 1.6));
+    c.beginPath(); c.arc(mx, my, 1.6, 0, Math.PI * 2); c.fill();
+  }
+  c.restore();
+}
+
 function drawRange(c: CanvasRenderingContext2D, x: number, y: number, r: number, ok: boolean): void {
   c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2);
   c.fillStyle = ok ? "rgba(80,200,80,0.14)" : "rgba(200,50,40,0.16)";
@@ -3745,7 +3765,12 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
   // crops planted before wave 1
   for (const cr of s.crops) {
     c.save(); c.translate(cr.x, cr.y);
-    if (s.planting && CROPS[cr.kind].r) { c.setLineDash([5, 5]); c.strokeStyle = "rgba(255,240,180,0.45)"; c.lineWidth = 1.5; c.beginPath(); c.arc(0, 0, CROPS[cr.kind].r, 0, Math.PI * 2); c.stroke(); c.setLineDash([]); }
+    const showRing = CROPS[cr.kind].r > 0 && (s.planting || s.selCrop === cr.id);
+    if (showRing) {
+      const lav = cr.kind === "indicaCrop";
+      if (s.selCrop === cr.id) { c.fillStyle = lav ? "rgba(170,120,230,0.12)" : "rgba(255,220,90,0.10)"; c.beginPath(); c.arc(0, 0, CROPS[cr.kind].r, 0, Math.PI * 2); c.fill(); }
+      c.setLineDash([5, 5]); c.strokeStyle = lav ? "rgba(196,160,255,0.75)" : "rgba(255,240,180,0.55)"; c.lineWidth = s.selCrop === cr.id ? 2.5 : 1.5; c.beginPath(); c.arc(0, 0, CROPS[cr.kind].r, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+    }
     c.scale(1.3, 1.3);
     drawCrop(c, cr.kind, s.time + cr.id, clamp((s.time - cr.born) / 2.5, 0, 1));
     c.restore();
@@ -3808,6 +3833,7 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
   for (const pass of [false, true]) {
   for (const e of s.enemies) {
     if (e.flying !== pass) continue;
+    if (!e.flying && s.crops.length && lavMul(s, e) < 1) drawLavSlowMark(c, e, s.time);
     if (e.camo) c.globalAlpha = 0.55;
     c.save();
     c.translate(e.x, e.y);
@@ -4236,6 +4262,11 @@ export default function CowboyJohnsCropDefense() {
       bump();
       return;
     }
+    // tap a planted crop (after the planting phase) to show its reach ring
+    if (!s.planting && !s.placing) {
+      const cr = s.crops.find((k) => dist(p.x, p.y, k.x, k.y) < 24);
+      if (cr) { s.selCrop = s.selCrop === cr.id ? null : cr.id; s.selected = null; bump(); return; }
+    }
     // select tower?
     let best: Tower | null = null, bd = 28;
     for (const tw of s.towers) {
@@ -4243,6 +4274,7 @@ export default function CowboyJohnsCropDefense() {
       if (dd < bd) { bd = dd; best = tw; }
     }
     s.selected = best ? best.id : null;
+    s.selCrop = null;
     bump();
   }, [bump, toast]);
 
@@ -4768,7 +4800,7 @@ export default function CowboyJohnsCropDefense() {
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Placing</h3>
       <p>Pick a tower in the shop, then drag it onto the field. A ghost and range circle follow your pointer or finger — green is a valid spot, red is not. Release to set it down, then Confirm ✓ to plant or Cancel ✗ to put it back. You can drag a pending tower again to nudge it before you confirm. Sticky Traps must sit <b>on</b> the path; everything else sits off it. Tap a placed tower to upgrade or sell.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Strain and planting</h3>
-      <p>A new farm starts by picking a strain. <b>Sativa</b> unlocks the Hummingbird Feeder (fast, long-reaching, hits flyers) and the Sunflower crop (nearby towers strike 6% faster). <b>Indica</b> unlocks the Garlic Smudge Pot (calming smoke that slows and stings every pest nearby) and the Lavender crop (pests near it crawl 8% slower). Before wave 1 you plant two crops on open ground — Clover Cover pays $10 per cleared wave — then press <b>Start Waves</b>.</p>
+      <p>A new farm starts by picking a strain. <b>Sativa</b> unlocks the Hummingbird Feeder (fast, long-reaching, hits flyers) and the Sunflower crop (nearby towers strike 6% faster). <b>Indica</b> unlocks the Garlic Smudge Pot (calming smoke that slows and stings every pest nearby) and the Lavender crop (pests near it crawl 14% slower). Before wave 1 you plant two crops on open ground — Clover Cover pays $10 per cleared wave — then press <b>Start Waves</b>.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Upgrades</h3>
       <p>Each tower has two paths of four tiers. You can take one path all the way to 4 and the other up to 2 (4/2 or 2/4). Selling refunds 100% of what you spent, including every upgrade.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Pests</h3>
