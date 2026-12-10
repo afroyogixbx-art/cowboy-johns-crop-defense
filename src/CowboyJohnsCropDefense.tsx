@@ -537,10 +537,33 @@ function playDpr(): number {
 
 
 /* ---------- waves ---------- */
+/** Early-game relief: pest HP ×0.62 on wave 1, easing in a straight line to ×1.0 by wave 24 and after. */
+function earlyEase(wave: number): number {
+  if (wave >= EASE_END) return 1;
+  return EASE_START + (1 - EASE_START) * (Math.max(1, wave) - 1) / (EASE_END - 1);
+}
+const EASE_START = 0.62, EASE_END = 24;
+/** Early-game relief: non-boss pest speed ×0.85 on wave 1, easing to ×1.0 by wave 16. */
+function earlySpeed(wave: number): number {
+  if (wave >= SPD_END) return 1;
+  return SPD_START + (1 - SPD_START) * (Math.max(1, wave) - 1) / (SPD_END - 1);
+}
+const SPD_START = 0.85, SPD_END = 16;
+/** Early-game relief: non-boss leak damage ×0.5 on wave 1, easing to ×1.0 by wave 20. */
+function earlyLeak(wave: number): number {
+  if (wave >= LEAK_END) return 1;
+  return LEAK_START + (1 - LEAK_START) * (Math.max(1, wave) - 1) / (LEAK_END - 1);
+}
+const LEAK_START = 0.5, LEAK_END = 20;
+/** The wave-10 Locust Swarm King sheds locusts 1.6× slower (every 3.84 s instead of 2.4 s); back to normal from wave 20. */
+function bossShedEase(wave: number): number {
+  if (wave >= 20) return 1;
+  return 1.6 - 0.6 * (Math.max(10, wave) - 10) / 10;
+}
 function scaleHp(base: number, wave: number): number {
   const w = wave <= MAX_WAVE ? wave : MAX_WAVE + (wave - MAX_WAVE);
   const extra = wave > MAX_WAVE ? Math.pow(1.08, wave - MAX_WAVE) : 1;
-  return Math.max(1, Math.round(base * (1 + (Math.min(w, MAX_WAVE) - 1) * 0.13) * extra));
+  return Math.max(1, Math.round(base * (1 + (Math.min(w, MAX_WAVE) - 1) * 0.13) * extra * earlyEase(wave)));
 }
 function scaleKing(wave: number): number {
   const tier = Math.max(1, Math.ceil(wave / 10));
@@ -2923,7 +2946,7 @@ function spawnEnemy(s: Sim, kind: EnemyId, dist0 = 0): Enemy {
   const hp = (kind === "king" || kind === "joe") ? scaleKing(s.wave) * (kind === "joe" ? 1.15 : 1) : scaleHp(d.hp, s.wave);
   const e: Enemy = {
     id: nid(s), kind, dist: dist0, hp, max: hp, r: d.r, slow: 0, slowT: 0, stun: 0, dots: [],
-    armor: d.armor ?? 0, born: s.time, leak: d.leak, reward: d.reward, flying: !!d.flying, camo: !!d.camo,
+    armor: d.armor ?? 0, born: s.time, leak: d.boss ? d.leak : Math.max(1, Math.round(d.leak * earlyLeak(s.wave))), reward: d.reward, flying: !!d.flying, camo: !!d.camo,
     split: d.split, boss: !!d.boss, spawnT: kind === "queen" || kind === "king" ? 1.8 : 0, hitT: 0,
     x: 0, y: 0, ang: 0, spd: d.spd,
   };
@@ -3328,6 +3351,7 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   if (e.slowT <= 0) { e.slow = 0; e.slowT = 0; }
   e.stun -= dt;
   let spd = e.spd * (1 - clamp(e.slow, 0, 0.85));
+  if (!e.boss) spd *= earlySpeed(s.wave);
   if (s.crops.length) spd *= lavMul(s, e);
   if (e.stun > 0) spd = 0;
   e.dist += spd * dt;
@@ -3337,7 +3361,7 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   if (e.kind === "queen" || e.kind === "king" || e.kind === "joe") {
     e.spawnT -= dt;
     if (e.spawnT <= 0) {
-      e.spawnT = e.kind === "joe" ? 2.2 : e.kind === "king" ? 2.4 : 2.6;
+      e.spawnT = e.kind === "joe" ? 2.2 : e.kind === "king" ? 2.4 * bossShedEase(s.wave) : 2.6;
       const k: EnemyId = e.kind === "queen" ? "mite" : "locust";
       spawnEnemy(s, k, Math.max(0, e.dist - 18));
     }
@@ -4335,6 +4359,7 @@ export default function CowboyJohnsCropDefense() {
       plantCrop: (kind: string, x: number, y: number) => string;
       finishPlanting: () => boolean;
       digAt: (x: number, y: number) => boolean;
+      dbg: () => Record<string, unknown>;
       encodeLegacy: (d: SaveData) => string;
     };
     const api: Api = {
@@ -4373,6 +4398,7 @@ export default function CowboyJohnsCropDefense() {
       pickStrain: (st: string) => { const s = sim.current; if (!s || (st !== "sativa" && st !== "indica")) return false; pickStrain(s, st); bump(); return s.strain === st; },
       plantCrop: (kind: string, x: number, y: number) => { const s = sim.current; if (!s || CIDS.indexOf(kind as CropId) < 0) return "bad"; const ok = plantCrop(s, kind as CropId, x, y); bump(); return ok ? "ok" : "fail"; },
       finishPlanting: () => { const s = sim.current; if (!s) return false; const ok = finishPlanting(s); bump(); return ok; },
+      dbg: () => { const s = sim.current; if (!s) return {}; return { time: s.time, plen: PLEN, enemies: s.enemies.map((e) => ({ id: e.id, kind: e.kind, dist: e.dist, hp: e.hp, max: e.max, slow: e.slow, stun: e.stun, x: e.x, y: e.y, flying: e.flying })), towers: s.towers.map((t) => ({ id: t.id, kind: t.kind, x: t.x, y: t.y, cd: t.cd, a: t.a, b: t.b })), crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })) }; },
       digAt: (x: number, y: number) => { const s = sim.current; if (!s) return false; const ok = !!digCrop(s, x, y); bump(); return ok; },
       encodeLegacy: (d: SaveData) => exportCodeFrom(d),
       setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; applyStoryAfterWave(s); bump(); },
