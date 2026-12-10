@@ -200,6 +200,132 @@ try {
       await page.browserContext().close();
     }
   }
+  console.log("strain abilities (hummingbird, sunflower, garlic, lavender)");
+  {
+    const med = (a) => { const b = a.slice().sort((x, y) => x - y); return b.length ? b[Math.floor(b.length / 2)] : null; };
+    async function begin(strain, crops) {
+      const { page, errs } = await open(844, 390);
+      await tap(page, "new-game"); await sleep(250);
+      if (await has(page, "confirm-new")) await tap(page, "confirm-new");
+      for (let i = 0; i < 3; i++) { await api(page, "window.__CJCD.skipIntro()"); await tap(page, "skip-intro"); await tap(page, "skip-joe"); await sleep(120); }
+      await api(page, "window.__CJCD.pickStrain(" + JSON.stringify(strain) + ")");
+      const planted = [];
+      for (const c of crops) planted.push(await api(page, "window.__CJCD.plantCrop(" + JSON.stringify(c[0]) + "," + c[1] + "," + c[2] + ")"));
+      await api(page, "window.__CJCD.finishPlanting()");
+      await api(page, "window.__CJCD.setWave(1)");
+      await api(page, "window.__CJCD.cash(500000)");
+      return { page, errs, planted };
+    }
+    // Records, for each tower, the sim times at which its cooldown resets while a king is in reach.
+    const recordFires = (page, reach, maxMs, stopWhenAllCovered) => page.evaluate(async (reach, maxMs, stopWhenAllCovered) => {
+      const C = window.__CJCD;
+      const towers = C.dbg().towers.map((t) => ({ x: t.x, y: t.y, kind: t.kind, prev: t.cd, fires: [], covered: false, leftAt: null }));
+      const flyer = { seen: {}, hit: {} };
+      const kings = {};
+      const t0 = performance.now();
+      while (performance.now() - t0 < maxMs) {
+        const d = C.dbg();
+        for (const tr of towers) {
+          const tw = d.towers.find((t) => t.x === tr.x && t.y === tr.y);
+          if (!tw) continue;
+          const near = d.enemies.some((e) => e.kind === "king" && Math.hypot(e.x - tr.x, e.y - tr.y) <= reach);
+          if (near) { tr.covered = true; tr.leftAt = null; } else if (tr.covered && tr.leftAt === null) tr.leftAt = d.time;
+          if (tw.cd > tr.prev + 0.05 && near) tr.fires.push(d.time);
+          tr.prev = tw.cd;
+        }
+        for (const e of d.enemies) {
+          if (e.flying) { flyer.seen[e.id] = true; if (e.hp < e.max) flyer.hit[e.id] = true; }
+          if (e.kind === "king") {
+            const k = kings[e.id] || (kings[e.id] = { prevT: null, prevD: null, samples: [] });
+            if (k.prevT !== null && d.time > k.prevT) k.samples.push({ x: e.x, y: e.y, v: (e.dist - k.prevD) / (d.time - k.prevT), slow: e.slow, hp: e.hp });
+            k.prevT = d.time; k.prevD = e.dist;
+          }
+        }
+        if (stopWhenAllCovered && towers.length && towers.every((t) => t.leftAt !== null && d.time - t.leftAt > 1)) break;
+        await new Promise((r) => setTimeout(r, 16));
+      }
+      const ivs = (f) => { const o = []; for (let i = 1; i < f.length; i++) { const v = f[i] - f[i - 1]; if (v > 0.15 && v < 0.8) o.push(v); } return o; };
+      return {
+        towers: towers.map((t) => ({ x: t.x, y: t.y, kind: t.kind, fires: t.fires.length, iv: ivs(t.fires) })),
+        flyerSeen: Object.keys(flyer.seen).length, flyerHit: Object.keys(flyer.hit).length,
+        kings: Object.values(kings).map((k) => k.samples),
+      };
+    }, reach, maxMs, stopWhenAllCovered);
+
+    // ---- Sativa: Hummingbird Feeder + Sunflower ----
+    {
+      const { page, errs } = await begin("sativa", [["sativaCrop", 300, 310]]);
+      const near = await api(page, "window.__CJCD.place('hummingbird', 260, 300)");
+      const far = await api(page, "window.__CJCD.place('hummingbird', 300, 620)");
+      check("sativa: hummingbirds placed (one in sunflower glow, one outside)", near === "ok" && far === "ok", near + "/" + far);
+      await api(page, "window.__CJCD.spawn('king', 1, 150)");
+      await api(page, "window.__CJCD.spawn('king', 1, 980)");
+      const r = await recordFires(page, 140, 40000, true);
+      const tn = r.towers.find((t) => t.x === 260 && t.y === 300);
+      const tf = r.towers.find((t) => t.x === 300 && t.y === 620);
+      const mn = med(tn ? tn.iv : []), mf = med(tf ? tf.iv : []);
+      check("sativa: Hummingbird Feeder damages flying pests (king-shed locusts)", r.flyerSeen > 0 && r.flyerHit > 0, "seen " + r.flyerSeen + " hit " + r.flyerHit);
+      check("sativa: Hummingbird Feeder fire interval matches its 0.34 s stat (outside sunflower)", mf !== null && Math.abs(mf - 0.34) <= 0.025, "median " + mf + " over " + (tf ? tf.iv.length : 0) + " shots");
+      const ratio = mn && mf ? mn / mf : null;
+      check("sativa: Sunflower makes a tower in its glow ~6% faster (in/out interval ratio ~0.943)", ratio !== null && ratio > 0.91 && ratio < 0.975, "in " + mn + " / out " + mf + " = " + (ratio && ratio.toFixed(3)));
+      // both upgrade paths
+      const ups = await page.evaluate(async () => {
+        const C = window.__CJCD; const out = [];
+        C.selectNear(260, 300);
+        for (const p of [0, 0, 0, 0, 1, 1]) out.push(C.upgrade(p));
+        C.selectNear(300, 620);
+        for (const p of [1, 1, 1, 1, 0, 0]) out.push(C.upgrade(p));
+        await new Promise((r) => setTimeout(r, 1200));
+        return { out, tiers: C.dbg().towers.map((t) => t.a + "/" + t.b) };
+      });
+      check("sativa: Hummingbird upgrades on both paths (4/2 and 2/4), no errors", ups.out.every(Boolean) && ups.tiers.indexOf("4/2") >= 0 && ups.tiers.indexOf("2/4") >= 0 && errs.length === 0, JSON.stringify(ups) + errs.join("|"));
+      await page.browserContext().close();
+    }
+
+    // ---- Indica: Garlic Smudge Pot + Lavender ----
+    {
+      const { page, errs } = await begin("indica", [["indicaCrop", 300, 310]]);
+      const g = await api(page, "window.__CJCD.place('garlic', 620, 300)");
+      check("indica: garlic smudge pot placed away from lavender", g === "ok", g);
+      await api(page, "window.__CJCD.spawn('king', 1, 150)");
+      await api(page, "window.__CJCD.spawn('king', 1, 560)");
+      const r = await recordFires(page, 80, 40000, false);
+      // classify king samples: in lavender (<=110 of 300,310), in garlic smoke (<=82+22 of 620,300), neither
+      const lav = [], gar = [], none = [];
+      let garHpDrop = 0;
+      for (const ks of r.kings) {
+        let prevHp = null;
+        for (const smp of ks) {
+          const dLav = Math.hypot(smp.x - 300, smp.y - 310);
+          const dGar = Math.hypot(smp.x - 620, smp.y - 300);
+          if (dGar <= 100) { gar.push(smp); if (prevHp !== null && smp.hp < prevHp) garHpDrop += prevHp - smp.hp; }
+          else if (dLav <= 110) lav.push(smp);
+          else if (dLav > 150) none.push(smp);
+          prevHp = smp.hp;
+        }
+      }
+      const vNone = med(none.map((s) => s.v)), vLav = med(lav.map((s) => s.v)), vGar = med(gar.map((s) => s.v));
+      const lavRatio = vNone && vLav ? vLav / vNone : null;
+      check("indica: Lavender slows ground pests in its reach by ~14%", lavRatio !== null && lavRatio > 0.83 && lavRatio < 0.89, "in " + vLav + " / out " + vNone + " = " + (lavRatio && lavRatio.toFixed(3)) + " (n " + lav.length + "/" + none.length + ")");
+      const slowed = gar.filter((s) => s.slow >= 0.29).length;
+      check("indica: Garlic Smudge Pot smoke slows pests", gar.length > 0 && slowed >= gar.length * 0.6 && vGar !== null && vNone !== null && vGar < vNone * 0.8, "slowed samples " + slowed + "/" + gar.length + ", speed " + vGar + " vs " + vNone);
+      check("indica: Garlic Smudge Pot smoke damages pests", garHpDrop > 0, "hp lost in smoke " + garHpDrop.toFixed(1));
+      const ups = await page.evaluate(async () => {
+        const C = window.__CJCD; const out = [];
+        const spot = C.place("garlic", 300, 620);
+        C.selectNear(620, 300);
+        for (const p of [0, 0, 0, 0, 1, 1]) out.push(C.upgrade(p));
+        C.selectNear(300, 620);
+        for (const p of [1, 1, 1, 1, 0, 0]) out.push(C.upgrade(p));
+        await new Promise((r) => setTimeout(r, 1200));
+        return { spot, out, tiers: C.dbg().towers.map((t) => t.a + "/" + t.b) };
+      });
+      check("indica: Garlic upgrades on both paths (4/2 and 2/4), no errors", ups.spot === "ok" && ups.out.every(Boolean) && ups.tiers.indexOf("4/2") >= 0 && ups.tiers.indexOf("2/4") >= 0 && errs.length === 0, JSON.stringify(ups) + errs.join("|"));
+      check("indica: no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+  }
+
   if (SHOTS) {
     console.log("shots");
     await midwaveShot(390, 844, "portrait");
