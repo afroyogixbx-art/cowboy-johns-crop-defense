@@ -4776,7 +4776,7 @@ const GOOD_VS: Record<TowerId, string> = {
   uv: "The answer to mildew: reveals and burns hidden pests, hits flyers.",
   duster: "Blankets crowds along the path from the air, flyers too.",
   hummingbird: "Fast, long-reaching jabs that are great against flyers.",
-  garlic: "Smoke slows and stings every pest in a circle around it.",
+  garlic: "Best at a bend where pests bunch up — it slows whole packs at once.",
 };
 function fmtS(n: number): string { return (Math.round(n * 100) / 100).toString(); }
 /** One plain line of key numbers for a tower at a given tier. */
