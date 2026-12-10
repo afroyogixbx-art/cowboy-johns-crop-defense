@@ -327,6 +327,94 @@ try {
     }
   }
 
+  console.log("harvest blessings (every 5th wave)");
+  {
+    const { page, errs } = await open(390, 844);
+    await newGame(page, "sativa");
+    await api(page, "window.__CJCD.finishPlanting()");
+    await api(page, "window.__CJCD.setWave(4)");
+    await api(page, "window.__CJCD.startWave()");
+    await api(page, "window.__CJCD.endWave()");
+    let b = await api(page, "window.__CJCD.blessState()");
+    check("no blessing after wave 4", !b.offer, JSON.stringify(b.offer));
+    await api(page, "window.__CJCD.startWave()");
+    await api(page, "window.__CJCD.endWave()");
+    b = await api(page, "window.__CJCD.blessState()");
+    await sleep(250);
+    check("clearing wave 5 offers 3 distinct blessings", !!b.offer && b.offer.length === 3 && new Set(b.offer.map((o) => o.id)).size === 3, JSON.stringify(b.offer));
+    check("celebration card is shown", await has(page, "bless-card"));
+    check("next wave is held until a blessing is picked", (await api(page, "window.__CJCD.startWave()")) === false);
+    // force a known offer, pick Scarecrow's Ward by tapping its card
+    await api(page, 'window.__CJCD.offerBless(["shield","dust","buff"], "ladybug")');
+    await sleep(200);
+    await tap(page, "bless-shield");
+    await sleep(200);
+    b = await api(page, "window.__CJCD.blessState()");
+    check("tapping a blessing takes it and closes the card", !b.offer && b.bc.shield === 6 && !(await has(page, "bless-card")), JSON.stringify(b));
+    check("active blessing shows as a HUD chip", await has(page, "chip-shield"));
+    await tap(page, "chip-shield");
+    const ct = await page.$eval('[data-testid="info-panel"]', (el) => el.textContent || "").catch(() => "");
+    check("tapping a chip shows its description", /Scarecrow's Ward/.test(ct) && /next 6/.test(ct), ct.slice(0, 120));
+    // ward effect: a leak costs no health and uses a charge
+    const lives0 = (await api(page, "window.__CJCD.get()")).lives;
+    await api(page, "window.__CJCD.leak()");
+    await sleep(700);
+    b = await api(page, "window.__CJCD.blessState()");
+    check("Ward absorbs a leak (no health lost, 5 left)", b.lives === lives0 && b.bc.shield === 5, "lives " + lives0 + "->" + b.lives + " shield " + b.bc.shield);
+    // persistence: save code keeps blessings; an old save without the fields loads with none
+    const code = await api(page, "window.__CJCD.save()");
+    await api(page, "window.__CJCD.load(" + JSON.stringify(code) + ")");
+    b = await api(page, "window.__CJCD.blessState()");
+    check("blessings + charges survive save/load", b.bc.shield === 5 && b.blessings.length === 1 && b.blessings[0].id === "shield", JSON.stringify(b));
+    const legacy = await api(page, 'window.__CJCD.encodeLegacy({ v: 1, mapId: "johns-south-field", wave: 7, cash: 300, lives: 80, maxLives: 100, won40: false, towers: [], seen: [], strain: "sativa", crops: [], planting: false })');
+    check("old save loads", (await api(page, "window.__CJCD.load(" + JSON.stringify(legacy) + ")")) === "ok");
+    b = await api(page, "window.__CJCD.blessState()");
+    check("old save defaults to no blessings", b.blessings.length === 0 && b.bc.shield === 0 && b.bc.dust === 0 && !b.offer, JSON.stringify(b));
+    // Sun-Kissed: +15% damage on ladybugs
+    await api(page, "window.__CJCD.cash(5000)");
+    await api(page, 'window.__CJCD.place("ladybug", 300, 620)');
+    await api(page, "window.__CJCD.confirmPending()");
+    await api(page, "window.__CJCD.selectNear(300, 620)");
+    await sleep(200);
+    const st0 = await page.$eval('[data-testid="upgrade-stats"]', (el) => el.textContent || "").catch(() => "");
+    await api(page, 'window.__CJCD.offerBless(["buff","tier","roots"], "ladybug")');
+    await api(page, "window.__CJCD.bless(0)");
+    await api(page, "window.__CJCD.selectNear(300, 620)");
+    await sleep(200);
+    const st1 = await page.$eval('[data-testid="upgrade-stats"]', (el) => el.textContent || "").catch(() => "");
+    const dm = (t) => { const m = /([\d.]+) dmg/.exec(t); return m ? Number(m[1]) : NaN; };
+    check("Sun-Kissed Ladybug raises ladybug damage 15%", Math.abs(dm(st1) - Math.round(dm(st0) * 1.15 * 10) / 10) < 0.11, st0 + " -> " + st1);
+    // Green Thumb: next upgrade free
+    await api(page, 'window.__CJCD.offerBless(["tier","dust","lasso"])');
+    await api(page, "window.__CJCD.bless(0)");
+    const cashT = (await api(page, "window.__CJCD.get()")).cash;
+    const upOk = await api(page, "window.__CJCD.upgrade(0)");
+    b = await api(page, "window.__CJCD.blessState()");
+    check("Green Thumb makes the next upgrade free", upOk === true && (await api(page, "window.__CJCD.get()")).cash === cashT && b.bc.tier === 0);
+    // Dust Storm + Lasso abilities
+    await api(page, 'window.__CJCD.offerBless(["dust","lasso","roots"])');
+    await api(page, "window.__CJCD.bless(0)");
+    await api(page, "window.__CJCD.bless(0)");
+    await api(page, 'window.__CJCD.offerBless(["lasso","roots","tier"])');
+    await api(page, "window.__CJCD.bless(0)");
+    await api(page, "window.__CJCD.startWave()");
+    await sleep(300);
+    const dOk = await api(page, 'window.__CJCD.useBless("dust")');
+    b = await api(page, "window.__CJCD.blessState()");
+    check("Dust Storm starts an 8 s slow and spends a charge", dOk === true && b.dustT > 7 && b.bc.dust === 1, JSON.stringify(b));
+    await api(page, 'window.__CJCD.spawn("beetle", 1, 200)');
+    const lOk = await api(page, 'window.__CJCD.useBless("lasso")');
+    const en = (await api(page, "window.__CJCD.dbg()")).enemies;
+    check("Lasso stuns the toughest pest", lOk === true && en.some((e) => e.stun > 2), JSON.stringify(en.map((e) => [e.kind, e.stun])).slice(0, 160));
+    const ml0 = (await api(page, "window.__CJCD.blessState()")).maxLives;
+    await api(page, "window.__CJCD.endWave()");
+    await api(page, 'window.__CJCD.offerBless(["roots","tier","dust"])');
+    await api(page, "window.__CJCD.bless(0)");
+    check("Deep Roots adds 10 max health", (await api(page, "window.__CJCD.blessState()")).maxLives === ml0 + 10);
+    check("blessings: no page errors", errs.length === 0, errs.join(" | "));
+    await page.browserContext().close();
+  }
+
   console.log("bottom-bar descriptions");
   {
     for (const [w, h, tag] of [[390, 844, "portrait"], [844, 390, "landscape"]]) {

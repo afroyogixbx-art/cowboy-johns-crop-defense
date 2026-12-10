@@ -58,7 +58,12 @@ interface SaveData {
   towers: { kind: TowerId; x: number; y: number; a: number; b: number; tgt: TargetMode; charges: number; spent: number }[];
   seen: EnemyId[]; revealed?: boolean; freeUsed?: boolean; speed?: number;
   strain?: Strain; crops?: { kind: CropId; x: number; y: number }[]; planting?: boolean;
+  /** Harvest Blessings (added later; old saves simply have none). */
+  blessings?: BlessPick[]; bc?: BlessCharges; blessOffer?: BlessPick[] | null;
 }
+type BlessId = "tier" | "dust" | "shield" | "buff" | "lasso" | "roots";
+interface BlessPick { id: BlessId; kind?: TowerId }
+interface BlessCharges { tier: number; dust: number; lasso: number; shield: number }
 interface Sim {
   screen: Screen; mapId: string; wave: number; waving: boolean; cash: number; lives: number; maxLives: number;
   speed: number; towers: Tower[]; enemies: Enemy[]; shots: Shot[]; planes: Plane[]; floats: FloatT[]; fx: Fx[];
@@ -70,6 +75,8 @@ interface Sim {
   strain: Strain | null; crops: Crop[]; planting: boolean; placingCrop: CropId | null;
   /** Crop whose reach ring is shown because the player tapped it (not saved). */
   selCrop: number | null;
+  /** Harvest Blessings picked so far, their charges, the open pick-1-of-3 card, and the Dust Storm timer. */
+  blessings: BlessPick[]; bc: BlessCharges; blessOffer: BlessPick[] | null; dustT: number;
 }
 
 const WW = 1000, WH = 800, PATH_W = 44, START_CASH = 0, START_LIVES = 100, MAX_WAVE = 40, SAVE_KEY = "cjcd-save-v1", CODE_PFX = "CJ1.";
@@ -465,6 +472,7 @@ function simToSave(s: Sim): SaveData {
     towers: s.towers.map((t) => ({ kind: t.kind, x: t.x, y: t.y, a: t.a, b: t.b, tgt: t.tgt, charges: t.charges, spent: t.spent })),
     seen: s.seen.slice(), revealed: s.revealed, freeUsed: s.freeUsed, speed: s.speed,
     strain: s.strain ?? undefined, crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })), planting: s.planting,
+    blessings: s.blessings.map((b) => ({ ...b })), bc: { ...s.bc }, blessOffer: s.blessOffer ? s.blessOffer.map((b) => ({ ...b })) : null,
   };
 }
 function exportCodeFrom(data: SaveData): string {
@@ -537,6 +545,112 @@ function playDpr(): number {
   return Math.min(1.5, dpr);
 }
 
+
+/* ---------- Harvest Blessings (a non-cash gift after every 5th wave) ---------- */
+const BLESS_EVERY = 5, BLESS_BUFF = 0.15, DUST_T = 8, DUST_MUL = 0.6, DUST_BOSS_MUL = 0.8, LASSO_STUN = 3, LASSO_BOSS_STUN = 1;
+const BLESS_GIVE = { tier: 1, dust: 2, lasso: 3, shield: 6, roots: 10, rootsHeal: 15 };
+const BLESS_IDS: BlessId[] = ["tier", "dust", "shield", "buff", "lasso", "roots"];
+const BLESS: Record<BlessId, { name: string; icon: string; line1: string; line2: string }> = {
+  tier: { name: "Green Thumb", icon: "⭐", line1: "Your next tower upgrade is free — any tower, either path.", line2: "One free tier (no cash spent). Stacks if you pick it again." },
+  dust: { name: "Dust Storm", icon: "🌪️", line1: "John kicks up a storm: every pest crawls at 60% speed for 8 s.", line2: "2 charges, used from the blessing chips during a wave. Bosses only drop to 80%." },
+  shield: { name: "Scarecrow's Ward", icon: "🛡️", line1: "The plant shrugs off the next 6 pests that reach it.", line2: "Blocks regular pests only — bosses still hurt. Ward charges stack." },
+  buff: { name: "Sun-Kissed", icon: "☀️", line1: "+15% damage forever for one tower type.", line2: "Every tower of that type gets it, old and new. Stacks." },
+  lasso: { name: "John's Lasso", icon: "🪢", line1: "John ropes the toughest pest on the field and holds it still.", line2: "3 charges. Stuns 3 s (bosses 1 s). Use it from the blessing chips." },
+  roots: { name: "Deep Roots", icon: "🌱", line1: "+10 max plant health and heal 15 right now.", line2: "Permanent. Best when leaks have been piling up." },
+};
+/** The live sim, so statsFor can apply Sun-Kissed buffs everywhere (combat, shop cards, upgrade panel). */
+let BLESS_SIM: Sim | null = null;
+function blessBuff(s: Sim | null, kind: TowerId): number {
+  if (!s) return 0;
+  let k = 0;
+  for (const b of s.blessings) if (b.id === "buff" && b.kind === kind) k += BLESS_BUFF;
+  return k;
+}
+function statsFor(kind: TowerId, a: number, b: number): TStats {
+  const st = statsForBase(kind, a, b);
+  const k = blessBuff(BLESS_SIM, kind);
+  if (k > 0) {
+    const m = (v: number): number => Math.round(v * (1 + k) * 10) / 10;
+    st.dmg = m(st.dmg); st.dot = m(st.dot); st.planeDmg = m(st.planeDmg); st.burn = m(st.burn);
+  }
+  return st;
+}
+function blessTitle(b: BlessPick): string {
+  return b.id === "buff" && b.kind ? "Sun-Kissed " + TDEF[b.kind].name : BLESS[b.id].name;
+}
+function blessInfo(b: BlessPick): { icon: string; title: string; line1: string; line2: string } {
+  const d = BLESS[b.id];
+  const line1 = b.id === "buff" && b.kind ? "+15% damage forever for every " + TDEF[b.kind].name + "." : d.line1;
+  return { icon: d.icon, title: blessTitle(b), line1, line2: d.line2 };
+}
+function rollBlessings(s: Sim, rnd: () => number = Math.random): BlessPick[] {
+  const pool = BLESS_IDS.slice();
+  for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
+  const owned = Array.from(new Set(s.towers.map((t) => t.kind)));
+  const kinds = owned.length ? owned : towersFor(s.strain).map((d) => d.id);
+  return pool.slice(0, 3).map((id) => id === "buff" ? { id, kind: kinds[Math.floor(rnd() * kinds.length)] } : { id });
+}
+function takeBlessing(s: Sim, i: number): boolean {
+  const o = s.blessOffer ? s.blessOffer[i] : undefined;
+  if (!o) return false;
+  s.blessings.push({ ...o });
+  if (o.id === "tier") s.bc.tier += BLESS_GIVE.tier;
+  else if (o.id === "dust") s.bc.dust += BLESS_GIVE.dust;
+  else if (o.id === "lasso") s.bc.lasso += BLESS_GIVE.lasso;
+  else if (o.id === "shield") s.bc.shield += BLESS_GIVE.shield;
+  else if (o.id === "roots") { s.maxLives += BLESS_GIVE.roots; s.lives = Math.min(s.maxLives, s.lives + BLESS_GIVE.rootsHeal); }
+  s.blessOffer = null;
+  addFloat(s, PLANT.x, PLANT.y - 70, blessTitle(o) + "!", "#f0d060");
+  addFx(s, PLANT.x, PLANT.y - 20, "ring", "#f0d060", 44, 0.6);
+  s.dirty = true;
+  persist(s);
+  return true;
+}
+function useDust(s: Sim): boolean {
+  if (s.bc.dust <= 0 || !s.waving || s.dustT > 0) return false;
+  s.bc.dust -= 1; s.dustT = DUST_T;
+  addFloat(s, WW * 0.5, 120, "Dust Storm!", "#e0c890");
+  s.dirty = true; persist(s);
+  return true;
+}
+function useLasso(s: Sim): boolean {
+  if (s.bc.lasso <= 0) return false;
+  let tgt: Enemy | null = null;
+  for (const e of s.enemies) if (e.hp > 0 && (!tgt || e.hp > tgt.hp)) tgt = e;
+  if (!tgt) return false;
+  s.bc.lasso -= 1;
+  tgt.stun = Math.max(tgt.stun, tgt.boss ? LASSO_BOSS_STUN : LASSO_STUN);
+  addFx(s, tgt.x, tgt.y, "ring", "#d8b060", 24, 0.5);
+  addFloat(s, tgt.x, tgt.y - 20, "Roped!", "#f0d060");
+  s.dirty = true; persist(s);
+  return true;
+}
+function blessKeyOf(s: Sim): string {
+  return JSON.stringify([s.blessOffer, s.bc, s.blessings.length, s.dustT > 0]);
+}
+function sanBless(d: SaveData): { blessings: BlessPick[]; bc: BlessCharges; offer: BlessPick[] | null } {
+  const okPick = (b: unknown): b is BlessPick => !!b && typeof b === "object" && BLESS_IDS.indexOf((b as BlessPick).id) >= 0 && ((b as BlessPick).id !== "buff" || TIDS.indexOf((b as BlessPick).kind as TowerId) >= 0);
+  const n = (v: unknown): number => typeof v === "number" && isFinite(v) ? Math.max(0, Math.min(99, Math.floor(v))) : 0;
+  const bc = d.bc || { tier: 0, dust: 0, lasso: 0, shield: 0 };
+  const offer = Array.isArray(d.blessOffer) ? d.blessOffer.filter(okPick) : [];
+  return {
+    blessings: Array.isArray(d.blessings) ? d.blessings.filter(okPick).map((b) => b.id === "buff" ? { id: b.id, kind: b.kind } : { id: b.id }) : [],
+    bc: { tier: n(bc.tier), dust: n(bc.dust), lasso: n(bc.lasso), shield: n(bc.shield) },
+    offer: offer.length ? offer : null,
+  };
+}
+/** Ground-level dust swirls while a Dust Storm is active (drawn under towers and pests). */
+function drawDustStorm(c: CanvasRenderingContext2D, t: number, left: number): void {
+  const a = Math.min(1, left / 1.2) * Math.min(1, (DUST_T - left) / 0.6 + 0.2);
+  c.save();
+  for (let i = 0; i < 9; i++) {
+    const x = ((i * 137 + t * (40 + i * 6)) % (WW + 300)) - 150, y = 120 + ((i * 97) % 640) + Math.sin(t * 0.8 + i) * 20, r = 90 + (i % 3) * 40;
+    const g = c.createRadialGradient(x, y, 4, x, y, r);
+    g.addColorStop(0, "rgba(210,180,120," + (0.22 * a).toFixed(3) + ")"); g.addColorStop(1, "rgba(210,180,120,0)");
+    c.fillStyle = g; c.beginPath(); c.ellipse(x, y, r, r * 0.55, 0.3, 0, Math.PI * 2); c.fill();
+  }
+  c.restore();
+}
 
 /* ---------- waves ---------- */
 /** Early-game relief (middle setting): pest HP ×0.81 on wave 1, easing in a straight line to ×1.0 by wave 19 and after. */
@@ -673,7 +787,7 @@ function baseStats(kind: TowerId): TStats {
   return z;
 }
 
-function statsFor(kind: TowerId, a: number, b: number): TStats {
+function statsForBase(kind: TowerId, a: number, b: number): TStats {
   const s = baseStats(kind);
   const A = clamp(a, 0, 4), B = clamp(b, 0, 4);
   if (kind === "ladybug") {
@@ -3716,6 +3830,13 @@ function addDot(e: Enemy, dps: number, dur: number, stacks: number): void {
 
 function leakEnemy(s: Sim, e: Enemy): void {
   e.hp = 0;
+  if (!e.boss && s.bc.shield > 0) {
+    s.bc.shield -= 1;
+    addFloat(s, PLANT.x, PLANT.y - 50, "Warded", "#f0d060");
+    addFx(s, PLANT.x, PLANT.y - 20, "ring", "#f0d060", 30, 0.4);
+    s.dirty = true;
+    return;
+  }
   s.lives = Math.max(0, s.lives - e.leak);
   s.shake = Math.min(0.45, s.shake + 0.18);
   addFloat(s, PLANT.x, PLANT.y - 50, `-${e.leak}`, "#e85d4c");
@@ -4059,6 +4180,7 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   let spd = e.spd * (1 - clamp(e.slow, 0, 0.85));
   if (!e.boss) spd *= earlySpeed(s.wave);
   if (s.crops.length) spd *= lavMul(s, e);
+  if (s.dustT > 0) spd *= e.boss ? DUST_BOSS_MUL : DUST_MUL;
   if (e.stun > 0) spd = 0;
   e.dist += spd * dt;
   posEnemy(e);
@@ -4075,7 +4197,7 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
 }
 
 function startWave(s: Sim): boolean {
-  if (s.waving || s.screen !== "play" || s.over || s.cut || s.planting || !s.strain) return false;
+  if (s.waving || s.screen !== "play" || s.over || s.cut || s.planting || !s.strain || s.blessOffer) return false;
   const groups = waveGroups(s.wave);
   s.spawnQ = [];
   for (const g of groups) {
@@ -4117,6 +4239,7 @@ function endWave(s: Sim): void {
     s.screen = "victory";
     say(s, "The crop stands, and that snake is done. You did good work, farmhand. South Field's still ours. Freeplay's open if you've still got fight in you.", true, 99, "john");
   }
+  if (s.wave % BLESS_EVERY === 0 && s.screen === "play" && !s.over) s.blessOffer = rollBlessings(s);
   s.wave += 1;
   applyStoryAfterWave(s);
   s.dirty = true;
@@ -4214,6 +4337,7 @@ function stepOnce(s: Sim, t: number): void {
     }
     s.spawnQ = rest;
   }
+  if (s.dustT > 0) s.dustT = Math.max(0, s.dustT - t);
   for (const e of s.enemies) updateEnemy(s, e, t);
   s.enemies = s.enemies.filter((e) => e.hp > 0);
   for (const tw of s.towers.slice()) {
@@ -4274,10 +4398,12 @@ function upgradeTower(s: Sim, tw: Tower, path: 0 | 1): boolean {
   const def = TDEF[tw.kind];
   const tier = path === 0 ? tw.a : tw.b;
   const up = def.paths[path][tier];
-  if (s.cash < up.cost) return false;
-  s.cash -= up.cost;
+  const free = s.bc.tier > 0;
+  if (!free && s.cash < up.cost) return false;
+  if (free) { s.bc.tier -= 1; addFloat(s, tw.x, tw.y - 24, "Green Thumb!", "#f0d060"); }
+  else s.cash -= up.cost;
   if (path === 0) tw.a += 1; else tw.b += 1;
-  tw.spent += up.cost;
+  if (!free) tw.spent += up.cost;
   const st = statsFor(tw.kind, tw.a, tw.b);
   if (st.charges && tw.kind === "sticky") tw.charges = st.charges;
   s.dirty = true;
@@ -4303,7 +4429,9 @@ function freshSim(): Sim {
     seen: [], dirty: false, over: false, pendingEnd: 0, shake: 0,
     revealed: false, joeHere: true, johnHere: true, freeUsed: false, cut: null,
     strain: null, crops: [], planting: true, placingCrop: null, selCrop: null,
+    blessings: [], bc: { tier: 0, dust: 0, lasso: 0, shield: 0 }, blessOffer: null, dustT: 0,
   };
+  BLESS_SIM = s;
   say(s, JOHN_INTRO, true, 99, "john", "intro");
   return s;
 }
@@ -4333,6 +4461,7 @@ function applySave(d: SaveData): Sim {
   }
   if (s.lives <= 0) { s.lives = 1; }
   s.cut = null;
+  { const b = sanBless(d); s.blessings = b.blessings; s.bc = b.bc; s.blessOffer = b.offer; }
   if (d.freeUsed !== undefined) s.freeUsed = !!d.freeUsed;
   else s.freeUsed = d.towers.length > 0 || d.cash > 0 || d.wave > 1;
   // Saves from before strains/crops: no strain (the game asks for one), no planting phase.
@@ -4439,6 +4568,7 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
   drawWindmillBlades(c, s.time);
   drawPondShimmer(c, s.time);
   drawClouds(c, s.time);
+  if (s.dustT > 0) drawDustStorm(c, s.time, s.dustT);
   if (s.cut && s.cut.kind === "betrayal") drawBetrayalSwarm(c, s.cut.t + (s.cut.phase > 0 ? 2.8 : 0));
   if (SETTINGS.hd) {
     const destE = Math.max(1, Math.round(96 * scale * dpr));
@@ -4460,6 +4590,11 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
   const sway = (Math.sin(s.time * 1.1) * 0.05 + windAt(s.time, PLANT.x) * 0.035) * (1 - wilt * 0.45);
   c.save();
   c.translate(PLANT.x, PLANT.y);
+  if (s.bc.shield > 0) {
+    const pa = 0.35 + Math.sin(s.time * 2.4) * 0.12;
+    c.strokeStyle = "rgba(240,208,96," + pa.toFixed(3) + ")"; c.lineWidth = 2; c.setLineDash([6, 5]);
+    c.beginPath(); c.ellipse(0, 14, 44, 20, 0, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+  }
   drawPlantPot(c, wilt);
   c.translate(0, 6);
   c.transform(1, 0, -sway, 1, 0, 0);
@@ -4720,6 +4855,7 @@ type Hud = {
   over: boolean; toast: string; startBanner: string; exitAsk: boolean; exitScreen: boolean; saveOpen: boolean; confirmNew: boolean; confirmRestart: boolean; hasSave: boolean;
   codeMsg: string; showingHelp: boolean; freeUsed: boolean; cut: Cutscene | null; hd: boolean;
   strain: Strain | null; planting: boolean; crops: number; placingCrop: CropId | null;
+  blessOffer: BlessPick[] | null; blessings: BlessPick[]; bc: BlessCharges; dusting: boolean; blessKey: string;
 };
 
 const INIT_HUD: Hud = {
@@ -4727,6 +4863,7 @@ const INIT_HUD: Hud = {
   placing: null, pendingPlace: null, selected: null, john: null, intro: false, won40: false, over: false, toast: "", startBanner: "",
   exitAsk: false, exitScreen: false, saveOpen: false, confirmNew: false, confirmRestart: false, hasSave: false, codeMsg: "", showingHelp: false, freeUsed: false, cut: null, hd: SETTINGS.hd,
   strain: null, planting: false, crops: 0, placingCrop: null,
+  blessOffer: null, blessings: [], bc: { tier: 0, dust: 0, lasso: 0, shield: 0 }, dusting: false, blessKey: "",
 };
 
 function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
@@ -4738,6 +4875,7 @@ function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
     speed: s.speed, placing: s.placing, pendingPlace: s.pendingPlace, selected: s.selected, john: s.john, intro: s.intro, won40: s.won40, over: s.over,
     showingHelp: extra.showingHelp === true, freeUsed: s.freeUsed, cut: s.cut,
     strain: s.strain, planting: s.planting, crops: s.crops.length, placingCrop: s.placingCrop,
+    blessOffer: s.blessOffer ? s.blessOffer.map((b) => ({ ...b })) : null, blessings: s.blessings.map((b) => ({ ...b })), bc: { ...s.bc }, dusting: s.dustT > 0, blessKey: blessKeyOf(s),
   };
 }
 
@@ -4876,9 +5014,9 @@ export default function CowboyJohnsCropDefense() {
         const h = hudRef.current;
         const hp = h.pendingPlace, sp = s.pendingPlace;
         const pendingChanged = (!hp && !!sp) || (!!hp && !sp) || (!!hp && !!sp && (hp.kind !== sp.kind || hp.drag !== sp.drag || hp.x !== sp.x || hp.y !== sp.y));
-        const need = h.cash !== s.cash || h.lives !== s.lives || h.wave !== s.wave || h.waving !== s.waving || h.screen !== s.screen || h.selected !== s.selected || h.placing !== s.placing || pendingChanged || (h.john?.text !== s.john?.text) || h.speed !== s.speed || h.freeUsed !== s.freeUsed || (h.cut?.phase !== s.cut?.phase) || h.strain !== s.strain || h.planting !== s.planting || h.crops !== s.crops.length || h.placingCrop !== s.placingCrop;
+        const need = h.cash !== s.cash || h.lives !== s.lives || h.wave !== s.wave || h.waving !== s.waving || h.screen !== s.screen || h.selected !== s.selected || h.placing !== s.placing || pendingChanged || (h.john?.text !== s.john?.text) || h.speed !== s.speed || h.freeUsed !== s.freeUsed || (h.cut?.phase !== s.cut?.phase) || h.strain !== s.strain || h.planting !== s.planting || h.crops !== s.crops.length || h.placingCrop !== s.placingCrop || h.blessKey !== blessKeyOf(s);
         if (need) {
-          const urgent = h.screen !== s.screen || h.selected !== s.selected || h.placing !== s.placing || pendingChanged || h.waving !== s.waving || (h.john?.text !== s.john?.text) || h.strain !== s.strain || h.planting !== s.planting || h.crops !== s.crops.length || h.placingCrop !== s.placingCrop;
+          const urgent = h.screen !== s.screen || h.selected !== s.selected || h.placing !== s.placing || pendingChanged || h.waving !== s.waving || (h.john?.text !== s.john?.text) || h.strain !== s.strain || h.planting !== s.planting || h.crops !== s.crops.length || h.placingCrop !== s.placingCrop || h.blessKey !== blessKeyOf(s);
           const nowB = now;
           if (urgent || nowB - ((window as unknown as { __cjcdBump?: number }).__cjcdBump ?? 0) > 120) {
             (window as unknown as { __cjcdBump?: number }).__cjcdBump = nowB;
@@ -5169,6 +5307,10 @@ export default function CowboyJohnsCropDefense() {
       load: (code: string) => string;
       skipIntro: () => void;
       endWave: () => void;
+      bless: (i: number) => boolean;
+      blessState: () => { offer: BlessPick[] | null; blessings: BlessPick[]; bc: BlessCharges; dustT: number; maxLives: number; lives: number };
+      useBless: (k: "dust" | "lasso") => boolean;
+      offerBless: (ids: BlessId[], kind?: TowerId) => void;
       sellSelected: () => void;
       upgrade: (path: 0 | 1) => boolean;
       selectNear: (x: number, y: number) => boolean;
@@ -5222,7 +5364,11 @@ export default function CowboyJohnsCropDefense() {
       dbg: () => { const s = sim.current; if (!s) return {}; return { time: s.time, plen: PLEN, enemies: s.enemies.map((e) => ({ id: e.id, kind: e.kind, dist: e.dist, hp: e.hp, max: e.max, slow: e.slow, stun: e.stun, x: e.x, y: e.y, flying: e.flying })), towers: s.towers.map((t) => ({ id: t.id, kind: t.kind, x: t.x, y: t.y, cd: t.cd, a: t.a, b: t.b })), crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })) }; },
       digAt: (x: number, y: number) => { const s = sim.current; if (!s) return false; const ok = !!digCrop(s, x, y); bump(); return ok; },
       encodeLegacy: (d: SaveData) => exportCodeFrom(d),
-      setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; applyStoryAfterWave(s); bump(); },
+      setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; s.blessOffer = null; applyStoryAfterWave(s); bump(); },
+      bless: (i: number) => { const s = sim.current; if (!s) return false; const ok = takeBlessing(s, i); bump(); return ok; },
+      blessState: () => { const s = sim.current; return s ? { offer: s.blessOffer, blessings: s.blessings, bc: s.bc, dustT: s.dustT, maxLives: s.maxLives, lives: s.lives } : { offer: null, blessings: [], bc: { tier: 0, dust: 0, lasso: 0, shield: 0 }, dustT: 0, maxLives: 0, lives: 0 }; },
+      useBless: (k: "dust" | "lasso") => { const s = sim.current; if (!s) return false; const ok = k === "dust" ? useDust(s) : useLasso(s); bump(); return ok; },
+      offerBless: (ids: BlessId[], kind?: TowerId) => { const s = sim.current; if (!s) return; s.blessOffer = ids.map((id) => id === "buff" ? { id, kind: kind ?? "ladybug" } : { id }); bump(); },
       endWave: () => { const s = sim.current; if (!s) return; s.enemies = []; s.spawnQ = []; s.planes = []; if (s.waving) endWave(s); bump(); },
       sellSelected: () => { const s = sim.current; const tw = s?.towers.find((t) => t.id === s.selected); if (s && tw) { sellTower(s, tw); bump(); } },
       upgrade: (path: 0 | 1) => { const s = sim.current; const tw = s?.towers.find((t) => t.id === s.selected); if (!s || !tw) return false; const ok = upgradeTower(s, tw, path); bump(); return ok; },
@@ -5360,7 +5506,7 @@ export default function CowboyJohnsCropDefense() {
                   <div style={{ fontSize: 13, fontWeight: 700 }}>{next.name}</div>
                   <div style={{ fontSize: 11, color: t.text.secondary, margin: "4px 0 2px" }}>{next.desc}</div>
                   {upgradeDeltaLine(sel.kind, sel.a, sel.b, path) ? <div data-testid={`upg-delta-${path}`} style={{ fontSize: 10.5, color: t.text.tertiary, margin: "0 0 6px", lineHeight: 1.3 }}>{upgradeDeltaLine(sel.kind, sel.a, sel.b, path)}</div> : <div style={{ height: 4 }} />}
-                  {btn(`Upgrade $${next.cost}`, () => { if (sim.current) upgradeTower(sim.current, sel, path); bump(); }, { tone: hud.cash >= next.cost ? "pri" : "ghost", small: true, test: `upg-${path}`, disabled: hud.cash < next.cost })}
+                  {btn(hud.bc.tier > 0 ? "Upgrade FREE ⭐" : `Upgrade $${next.cost}`, () => { if (sim.current) upgradeTower(sim.current, sel, path); bump(); }, { tone: hud.cash >= next.cost || hud.bc.tier > 0 ? "pri" : "ghost", small: true, test: `upg-${path}`, disabled: hud.cash < next.cost && hud.bc.tier <= 0 })}
                 </>
               ) : (
                 <div style={{ fontSize: 12, color: t.text.tertiary }}>{tier >= 4 ? "MAX" : "Locked — the other path is past tier 2."}</div>
@@ -5372,8 +5518,27 @@ export default function CowboyJohnsCropDefense() {
     </div>
   ) : null;
 
-  const infoKey = info && ((info === "tower:" + hud.placing) || (hud.pendingPlace && info === "tower:" + hud.pendingPlace.kind) || (info === "crop:" + hud.placingCrop)) ? info : null;
-  const infoData = infoKey && playHud && hud.screen === "play" && !hud.cut ? itemInfo(infoKey) : null;
+  // active Harvest Blessings as small chips (tap for the description; abilities have a Use button in the card)
+  const chips: { key: string; label: string; title: string; line1: string; line2: string; use?: "dust" | "lasso"; n?: number }[] = [];
+  {
+    const add = (id: BlessId, label: string, extra: { use?: "dust" | "lasso"; n?: number } = {}): void => { const b = blessInfo({ id }); chips.push({ key: id, label, title: b.title, line1: b.line1, line2: b.line2, ...extra }); };
+    if (hud.bc.tier > 0) add("tier", "⭐ ×" + hud.bc.tier);
+    if (hud.bc.dust > 0 || hud.dusting) add("dust", hud.dusting ? "🌪️ on" : "🌪️ ×" + hud.bc.dust, { use: "dust", n: hud.bc.dust });
+    if (hud.bc.lasso > 0) add("lasso", "🪢 ×" + hud.bc.lasso, { use: "lasso", n: hud.bc.lasso });
+    if (hud.bc.shield > 0) add("shield", "🛡️ " + hud.bc.shield);
+    const buffKinds = Array.from(new Set(hud.blessings.filter((b) => b.id === "buff" && b.kind).map((b) => b.kind as TowerId)));
+    for (const k of buffKinds) {
+      const n = hud.blessings.filter((b) => b.id === "buff" && b.kind === k).length, pct = Math.round(n * BLESS_BUFF * 100);
+      const b = blessInfo({ id: "buff", kind: k });
+      chips.push({ key: "buff-" + k, label: "☀️ " + TDEF[k].name.split(" ")[0] + " +" + pct + "%", title: b.title, line1: "+" + pct + "% damage for every " + TDEF[k].name + ".", line2: b.line2 });
+    }
+    const roots = hud.blessings.filter((b) => b.id === "roots").length;
+    if (roots) add("roots", "🌱 +" + roots * BLESS_GIVE.roots);
+  }
+  const chipFor = info && info.startsWith("bless:") ? chips.find((c) => "bless:" + c.key === info) : undefined;
+  const infoKey = info && ((info === "tower:" + hud.placing) || (hud.pendingPlace && info === "tower:" + hud.pendingPlace.kind) || (info === "crop:" + hud.placingCrop) || !!chipFor) ? info : null;
+  const infoData: { title: string; line1: string; line2: string; use?: "dust" | "lasso"; n?: number } | null = infoKey && playHud && hud.screen === "play" && !hud.cut ? (chipFor ? chipFor : itemInfo(infoKey)) : null;
+  const useOff = !!infoData && !!infoData.use && (!infoData.n || (infoData.use === "dust" && (!hud.waving || hud.dusting)));
   const infoBox = infoData ? (
     <div id="cjcd-info" data-testid="info-panel" data-keepinfo="1" role="note" style={{
       position: "absolute", left: 8, right: 8, bottom: 8, zIndex: 7, background: "rgba(42,30,18,0.94)", border: `1px solid ${t.border.focus}`,
@@ -5385,6 +5550,40 @@ export default function CowboyJohnsCropDefense() {
       </div>
       <div data-testid="info-line1" style={{ fontSize: 12, lineHeight: 1.35, marginTop: 2 }}>{infoData.line1}</div>
       <div data-testid="info-line2" style={{ fontSize: 11, lineHeight: 1.35, marginTop: 3, color: "#d8c49a" }}>{infoData.line2}</div>
+      {infoData.use ? (
+        <button type="button" data-testid="bless-use" disabled={useOff}
+          onClick={() => { const s = sim.current; if (!s) return; if (infoData.use === "dust") useDust(s); else useLasso(s); bump(); }}
+          style={{ marginTop: 6, background: "#e8c050", color: "#2a1e10", border: 0, borderRadius: 8, padding: "5px 12px", fontWeight: 800, fontSize: 12, cursor: "pointer", opacity: useOff ? 0.5 : 1 }}>
+          {infoData.use === "dust" ? (hud.dusting ? "Storm blowing…" : hud.waving ? "Use now" : "Use during a wave") : "Use now"} ({infoData.n ?? 0} left)
+        </button>
+      ) : null}
+    </div>
+  ) : null;
+  const chipRow = chips.length && playHud && hud.screen === "play" && !hud.cut ? (
+    <div data-testid="bless-chips" style={{ position: "absolute", left: 6, top: 6, zIndex: 6, display: "flex", flexWrap: "wrap", gap: 4, maxWidth: "70%", pointerEvents: "auto" }}>
+      {chips.map((c) => (
+        <button key={c.key} type="button" data-keepinfo="1" data-testid={"chip-" + c.key} aria-label={c.title}
+          onClick={() => setInfo(info === "bless:" + c.key ? null : "bless:" + c.key)}
+          style={{ background: "rgba(42,30,18,0.82)", color: "#f3e6c8", border: "1px solid rgba(232,192,80,0.7)", borderRadius: 999, padding: "2px 8px", fontSize: 11, fontWeight: 700, cursor: "pointer", lineHeight: 1.4 }}>{c.label}</button>
+      ))}
+    </div>
+  ) : null;
+  const blessCard = hud.blessOffer && playHud && hud.screen === "play" && !hud.cut ? (
+    <div data-testid="bless-card" style={{ position: "absolute", inset: 0, zIndex: 9, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(10,8,4,0.55)", padding: 10 }}>
+      <div style={{ background: "linear-gradient(180deg,#3e2c14,#22170b)", border: "2px solid #e8c050", borderRadius: 16, padding: 12, maxWidth: 620, width: "100%", maxHeight: "100%", overflowY: "auto", color: "#f3e6c8", boxShadow: "0 12px 40px rgba(0,0,0,0.6)" }}>
+        <div style={{ textAlign: "center", fontFamily: "Georgia, serif", fontWeight: 800, fontSize: 18, color: "#f0d060" }}>🌾 Harvest Blessing 🌾</div>
+        <div style={{ textAlign: "center", fontSize: 12, margin: "2px 0 8px", color: "#d8c49a" }}>Wave {hud.wave - 1} cleared! Pick one gift from the field.</div>
+        <div style={{ display: "flex", flexDirection: land ? "row" : "column", gap: 8 }}>
+          {hud.blessOffer.map((o, i) => { const b = blessInfo(o); return (
+            <button key={i} type="button" data-testid={"bless-" + o.id} onClick={() => { const s = sim.current; if (s) { takeBlessing(s, i); bump(); } }}
+              style={{ flex: 1, textAlign: "left", background: "rgba(255,240,200,0.08)", border: "1px solid rgba(232,192,80,0.6)", borderRadius: 12, padding: "8px 10px", color: "#f3e6c8", cursor: "pointer" }}>
+              <div style={{ fontWeight: 800, fontSize: 14 }}>{b.icon} {b.title}</div>
+              <div style={{ fontSize: 12, lineHeight: 1.35, marginTop: 2 }}>{b.line1}</div>
+              <div style={{ fontSize: 11, lineHeight: 1.35, marginTop: 3, color: "#d8c49a" }}>{b.line2}</div>
+            </button>
+          ); })}
+        </div>
+      </div>
     </div>
   ) : null;
 
@@ -5610,6 +5809,8 @@ export default function CowboyJohnsCropDefense() {
       <p>You're hired help on Cowboy John's hemp farm. Pests march the dirt path toward his plant. Place towers beside the path and don't let the crop wilt. Lives are the plant's health — it droops as it takes hits. John stops by with tips, and other hands on the farm have a routine of their own. There's no forced tutorial.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Placing</h3>
       <p>Pick a tower in the shop, then drag it onto the field. A ghost and range circle follow your pointer or finger — green is a valid spot, red is not. Release to set it down, then Confirm ✓ to plant or Cancel ✗ to put it back. You can drag a pending tower again to nudge it before you confirm. Sticky Traps must sit <b>on</b> the path; everything else sits off it. Tap a placed tower to upgrade or sell. Tapping a shop item or seed also shows a short card with what it does, what it is good against and its key numbers; tap anywhere else to close it.</p>
+      <h3 style={{ color: t.text.warning, fontSize: 16 }}>Harvest Blessings</h3>
+      <p>Every 5th wave you clear (5, 10, 15…) the field offers three random gifts — pick one: <b>Green Thumb</b> (your next upgrade is free), <b>Dust Storm</b> (2 charges: all pests at 60% speed for 8 s), <b>Scarecrow's Ward</b> (the plant ignores the next 6 regular pests that reach it), <b>Sun-Kissed</b> (+15% damage for one tower type), <b>John's Lasso</b> (3 charges: stun the toughest pest) or <b>Deep Roots</b> (+10 max health, heal 15). Active blessings show as small chips in the top-left of the field; tap one for its card, and use abilities from there. They are kept in your save.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Strain and planting</h3>
       <p>A new farm starts by picking a strain. <b>Sativa</b> unlocks the Hummingbird Feeder (fast, long-reaching, hits flyers) and the Sunflower crop (nearby towers strike 6% faster). <b>Indica</b> unlocks the Garlic Smudge Pot (calming smoke that slows and stings every pest nearby) and the Lavender crop (pests near it crawl 14% slower). Before wave 1 you plant two crops on open ground — Clover Cover pays $10 per cleared wave — then press <b>Start Waves</b>.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Upgrades</h3>
@@ -5703,6 +5904,8 @@ export default function CowboyJohnsCropDefense() {
                 onContextMenu={(e) => e.preventDefault()}
               />
               {infoBox}
+              {chipRow}
+              {blessCard}
               {hud.pendingPlace && !hud.pendingPlace.drag && hud.screen === "play" && !hud.cut && (() => {
                 const v = view.current;
                 const cssW = v.ox * 2 + WW * v.scale;
