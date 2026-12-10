@@ -539,28 +539,28 @@ function playDpr(): number {
 
 
 /* ---------- waves ---------- */
-/** Early-game relief: pest HP ×0.62 on wave 1, easing in a straight line to ×1.0 by wave 24 and after. */
+/** Early-game relief (middle setting): pest HP ×0.81 on wave 1, easing in a straight line to ×1.0 by wave 19 and after. */
 function earlyEase(wave: number): number {
   if (wave >= EASE_END) return 1;
   return EASE_START + (1 - EASE_START) * (Math.max(1, wave) - 1) / (EASE_END - 1);
 }
-const EASE_START = 0.62, EASE_END = 24;
-/** Early-game relief: non-boss pest speed ×0.85 on wave 1, easing to ×1.0 by wave 16. */
+const EASE_START = 0.81, EASE_END = 19;
+/** Early-game relief: non-boss pest speed ×0.92 on wave 1, easing to ×1.0 by wave 16. */
 function earlySpeed(wave: number): number {
   if (wave >= SPD_END) return 1;
   return SPD_START + (1 - SPD_START) * (Math.max(1, wave) - 1) / (SPD_END - 1);
 }
-const SPD_START = 0.85, SPD_END = 16;
-/** Early-game relief: non-boss leak damage ×0.5 on wave 1, easing to ×1.0 by wave 20. */
+const SPD_START = 0.92, SPD_END = 16;
+/** Early-game relief: non-boss leak damage ×0.75 on wave 1, easing to ×1.0 by wave 20. */
 function earlyLeak(wave: number): number {
   if (wave >= LEAK_END) return 1;
   return LEAK_START + (1 - LEAK_START) * (Math.max(1, wave) - 1) / (LEAK_END - 1);
 }
-const LEAK_START = 0.5, LEAK_END = 20;
-/** The wave-10 Locust Swarm King sheds locusts 1.6× slower (every 3.84 s instead of 2.4 s); back to normal from wave 20. */
+const LEAK_START = 0.75, LEAK_END = 20;
+/** The wave-10 Locust Swarm King sheds locusts ~1.29× slower (every 3.1 s instead of 2.4 s); back to normal from wave 20. */
 function bossShedEase(wave: number): number {
   if (wave >= 20) return 1;
-  return 1.6 - 0.6 * (Math.max(10, wave) - 10) / 10;
+  return 1.29 - 0.29 * (Math.max(10, wave) - 10) / 10;
 }
 function scaleHp(base: number, wave: number): number {
   const w = wave <= MAX_WAVE ? wave : MAX_WAVE + (wave - MAX_WAVE);
