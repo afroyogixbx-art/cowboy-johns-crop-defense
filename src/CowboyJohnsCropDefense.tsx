@@ -878,7 +878,7 @@ function drawHempLeaf(c: CanvasRenderingContext2D, x: number, y: number, s: numb
     const g = c.createLinearGradient(-w, 0, w * 0.6, -len);
     g.addColorStop(0, dark); g.addColorStop(0.55, col); g.addColorStop(1, light);
     c.fillStyle = g; c.fill();
-    c.strokeStyle = "rgba(14,30,8,0.55)"; c.lineWidth = Math.max(0.5, s * 0.022); c.lineJoin = "round"; c.stroke();
+    c.strokeStyle = SETTINGS.hd ? "rgba(14,30,8,0.26)" : "rgba(14,30,8,0.55)"; c.lineWidth = Math.max(0.5, s * 0.022); c.lineJoin = "round"; c.stroke();
     c.strokeStyle = "rgba(236,255,200,0.55)"; c.lineWidth = Math.max(0.4, s * 0.02);
     c.beginPath(); c.moveTo(0, -len * 0.04); c.quadraticCurveTo(bend * len * 0.1, -len * 0.5, px(0.92, 0, 0), -len * 0.92); c.stroke();
     c.restore();
@@ -949,7 +949,8 @@ function drawPlantPot(c: CanvasRenderingContext2D, wilt: number): void {
   const pg = c.createLinearGradient(-26, 0, 26, 0);
   pg.addColorStop(0, "#d48a56"); pg.addColorStop(0.45, "#b8643a"); pg.addColorStop(1, "#6e3418");
   c.beginPath(); c.moveTo(-26, 6); c.lineTo(-21, 26); c.quadraticCurveTo(0, 31, 21, 26); c.lineTo(26, 6); c.closePath();
-  c.fillStyle = pg; c.fill(); c.strokeStyle = "rgba(40,16,6,0.7)"; c.lineWidth = 1.6; c.stroke();
+  c.fillStyle = pg; c.fill(); c.strokeStyle = SETTINGS.hd ? "rgba(40,16,6,0.35)" : "rgba(40,16,6,0.7)"; c.lineWidth = SETTINGS.hd ? 0.8 : 1.6; c.stroke();
+  if (SETTINGS.hd) { c.fillStyle = "rgba(90,40,18,0.22)"; for (let i = 0; i < 26; i++) { const a = i * 1.37, rr3 = (i * 5.3) % 22; c.beginPath(); c.arc(Math.cos(a) * rr3 * 0.9, 16 + Math.sin(a * 1.7) * 8, 0.55, 0, Math.PI * 2); c.fill(); } }
   c.beginPath(); c.ellipse(0, 6, 29, 9, 0, 0, Math.PI * 2);
   c.fillStyle = goldGrad(c, -6, 2, 30, "#e8a070", "#9a4e28"); c.fill(); c.stroke();
   c.beginPath(); c.ellipse(0, 6.5, 24.5, 6.6, 0, 0, Math.PI * 2);
@@ -1349,6 +1350,7 @@ function drawGrassDetails(c: CanvasRenderingContext2D): void {
 const PAD_TILE = 256;
 
 function drawGrassPad(c: CanvasRenderingContext2D, w: number, h: number): void {
+  if (SETTINGS.hd) { drawGrassPadReal(c, w, h); return; }
   c.fillStyle = "#48b53a";
   c.fillRect(0, 0, w, h);
   const rng = mulberry(91);
@@ -1403,11 +1405,12 @@ function fillGrassMargins(c: CanvasRenderingContext2D, cssW: number, cssH: numbe
     }
     return;
   }
-  c.fillStyle = "#48b53a";
+  c.fillStyle = SETTINGS.hd ? REAL.grass : "#48b53a";
   c.fillRect(x0, y0, x1 - x0, y1 - y0);
 }
 
 function drawFarmBg(c: CanvasRenderingContext2D): void {
+  if (SETTINGS.hd) { drawFarmBgReal(c); return; }
   c.fillStyle = "#48b53a";
   c.fillRect(0, 0, WW, WH);
   const rng = mulberry(4);
@@ -1460,6 +1463,7 @@ function drawFarmBg(c: CanvasRenderingContext2D): void {
 }
 
 function drawCropLayer(c: CanvasRenderingContext2D, frame: number): void {
+  if (SETTINGS.hd) { drawCropLayerReal(c, frame); return; }
   const rng = mulberry(21);
   let n = 0;
   for (let i = 0; i < 220 && n < 120; i++) {
@@ -1478,6 +1482,701 @@ function talkOpen(t: number, talking: boolean): number {
   if (!talking) return 0;
   const p = (t * 6.5) % 1;
   return p < 0.55 ? 0.15 + Math.sin(p * Math.PI * 2) * 0.55 : 0.05;
+}
+
+/* ---------- HD realism layer (non-pest art only; classic keeps the cartoon versions above) ----------
+ * Everything here is pre-rendered once into SPR.farm / SPR.pad or cached sprites, so phones only pay
+ * a blit per frame. None of these touch the pest helpers (ink, oval, disc, shadowBlob, toon*, bug*). */
+const REAL = { grass: "#5f7e34", grassDk: "#3c5626", grassLt: "#86a052", dry: "#a29a5a", soil: "#6a4e34", soilDk: "#46321f", dirt: "#b69466", dirtDk: "#7c6242", dirtLt: "#d2b484" };
+let REAL_NOISE: HTMLCanvasElement | null = null;
+/** 256px tileable fractal value noise (grey), generated once. */
+function realNoise(): HTMLCanvasElement {
+  if (REAL_NOISE) return REAL_NOISE;
+  const N = 256, cv = makeC(N, N), x = cv.getContext("2d");
+  REAL_NOISE = cv;
+  if (!x) return cv;
+  const img = x.createImageData(N, N), acc = new Float32Array(N * N);
+  const rng = mulberry(1234);
+  let amp = 1, tot = 0;
+  for (const P of [4, 8, 16, 32, 64, 128]) {
+    const lat = new Float32Array(P * P);
+    for (let i = 0; i < lat.length; i++) lat[i] = rng();
+    const cell = N / P;
+    for (let py = 0; py < N; py++) {
+      const gy = py / cell, y0 = Math.floor(gy), fy = gy - y0, sy = fy * fy * (3 - 2 * fy);
+      const r0 = (y0 % P) * P, r1 = ((y0 + 1) % P) * P;
+      for (let px = 0; px < N; px++) {
+        const gx = px / cell, x0 = Math.floor(gx), fx = gx - x0, sx = fx * fx * (3 - 2 * fx);
+        const c0 = x0 % P, c1 = (x0 + 1) % P;
+        const a = lat[r0 + c0] + (lat[r0 + c1] - lat[r0 + c0]) * sx;
+        const b = lat[r1 + c0] + (lat[r1 + c1] - lat[r1 + c0]) * sx;
+        acc[py * N + px] += (a + (b - a) * sy) * amp;
+      }
+    }
+    tot += amp; amp *= 0.58;
+  }
+  for (let i = 0; i < N * N; i++) {
+    const v = Math.round(clamp((acc[i] / tot - 0.5) * 2.4 + 0.5, 0, 1) * 255), k = i * 4;
+    img.data[k] = v; img.data[k + 1] = v; img.data[k + 2] = v; img.data[k + 3] = 255;
+  }
+  x.putImageData(img, 0, 0);
+  return cv;
+}
+/** Lay the noise over a w×h area with a blend mode; k scales the grain, (ox, oy) decorrelates layers. */
+function realTexture(c: CanvasRenderingContext2D, w: number, h: number, k: number, alpha: number, op: GlobalCompositeOperation, ox = 0, oy = 0): void {
+  const pat = c.createPattern(realNoise(), "repeat");
+  if (!pat) return;
+  c.save(); c.globalCompositeOperation = op; c.globalAlpha = alpha;
+  c.translate(ox, oy); c.scale(k, k); c.fillStyle = pat; c.fillRect(-ox / k, -oy / k, w / k, h / k);
+  c.restore();
+}
+/** Short grass blades, batched into one path per colour. wrap>0 repeats blades across tile edges. */
+function realBlades(c: CanvasRenderingContext2D, n: number, seed: number, w: number, h: number, ok: (x: number, y: number) => boolean, cols: string[], hMin: number, hMax: number, lw: number, wrap = 0): void {
+  const rng = mulberry(seed);
+  c.lineCap = "round";
+  for (let ci = 0; ci < cols.length; ci++) {
+    c.strokeStyle = cols[ci]; c.lineWidth = lw;
+    c.beginPath();
+    for (let i = 0; i < n / cols.length; i++) {
+      const x = rng() * w, y = rng() * h, hh = hMin + rng() * (hMax - hMin), lean = (rng() - 0.5) * hh * 0.7;
+      if (!ok(x, y)) continue;
+      const offs = wrap ? [[0, 0], [-wrap, 0], [wrap, 0], [0, -wrap], [0, wrap]] : [[0, 0]];
+      for (const [dx, dy] of offs) {
+        const bx = x + dx, by = y + dy;
+        if (dx || dy) { if (bx < -12 || bx > w + 12 || by < -12 || by > h + 12) continue; }
+        c.moveTo(bx, by); c.quadraticCurveTo(bx + lean * 0.4, by - hh * 0.6, bx + lean, by - hh);
+      }
+    }
+    c.stroke();
+  }
+}
+/** Soft blotches of drier and lusher grass. */
+function realBlotches(c: CanvasRenderingContext2D, n: number, seed: number, w: number, h: number, wrap = 0): void {
+  const rng = mulberry(seed);
+  const tones = ["rgba(150,152,64,", "rgba(46,74,26,", "rgba(118,142,58,", "rgba(64,96,34,"];
+  for (let i = 0; i < n; i++) {
+    const x = rng() * w, y = rng() * h, r = 30 + rng() * 90, a = 0.08 + rng() * 0.14, tone = tones[i % tones.length];
+    const offs = wrap ? [[0, 0], [-wrap, 0], [wrap, 0], [0, -wrap], [0, wrap], [-wrap, -wrap], [wrap, wrap], [-wrap, wrap], [wrap, -wrap]] : [[0, 0]];
+    for (const [dx, dy] of offs) {
+      const bx = x + dx, by = y + dy;
+      if (bx < -r || bx > w + r || by < -r || by > h + r) continue;
+      const g = c.createRadialGradient(bx, by, 0, bx, by, r);
+      g.addColorStop(0, tone + a + ")"); g.addColorStop(1, tone + "0)");
+      c.fillStyle = g; c.fillRect(bx - r, by - r, r * 2, r * 2);
+    }
+  }
+}
+/** Natural meadow ground: base, large/small noise, blotches, then thousands of fine blades. */
+function realGround(c: CanvasRenderingContext2D, w: number, h: number, seed: number, ok: (x: number, y: number) => boolean, wrap = 0): void {
+  c.fillStyle = REAL.grass; c.fillRect(0, 0, w, h);
+  realBlotches(c, Math.round(w * h / 9000), seed, w, h, wrap);
+  realTexture(c, w, h, wrap ? 1 : 3, 0.18, "overlay", 0, 0);
+  realTexture(c, w, h, wrap ? 0.5 : 0.75, 0.22, "soft-light", 37, 91);
+  const area = w * h / 1000;
+  realBlades(c, area * 9, seed + 1, w, h, ok, ["#3e5a22", "#4c6e2a", "#5a7c30", "#34501e"], 3, 7, 0.8, wrap);
+  realBlades(c, area * 4, seed + 2, w, h, ok, ["#7e9a4c", "#94ac5c", "#6e8a40"], 2.5, 6, 0.6, wrap);
+  realBlades(c, area * 0.35, seed + 3, w, h, ok, ["#a8ac60", "#98a050"], 3, 6, 0.5, wrap);
+}
+function realPolyline(c: CanvasRenderingContext2D, off: number): void {
+  // sample the track densely and offset along a smoothed normal so ruts and edges bend softly at corners
+  c.beginPath();
+  const step = 4;
+  for (let d = 0; d <= PLEN + 0.01; d += step) {
+    const dd = Math.min(d, PLEN), p = posAt(dd), a = posAt(Math.max(0, dd - 10)), b = posAt(Math.min(PLEN, dd + 10));
+    let dx = b.x - a.x, dy = b.y - a.y; const L = Math.hypot(dx, dy) || 1; dx /= L; dy /= L;
+    const x = p.x - dy * off, y = p.y + dx * off;
+    if (d === 0) c.moveTo(x, y); else c.lineTo(x, y);
+  }
+  if (off === 0) { const e = PATH_RAW[PATH_RAW.length - 1]; c.lineTo(e.x, e.y); }
+}
+/** Packed-dirt farm track with wheel ruts, a grassy hump, pebbles and soft worn edges (no outline). */
+function realPath(c: CanvasRenderingContext2D): void {
+  const sc = c.getTransform().a || 1;
+  c.save(); c.lineJoin = "round"; c.lineCap = "round";
+  // worn, trampled grass either side
+  for (const [wd, col] of [[PATH_W + 26, "rgba(120,110,60,0.10)"], [PATH_W + 16, "rgba(110,92,56,0.16)"], [PATH_W + 8, "rgba(84,66,40,0.22)"]] as [number, string][]) {
+    realPolyline(c, 0); c.strokeStyle = col; c.lineWidth = wd; c.stroke();
+  }
+  c.restore();
+  const layer = makeC(Math.round(WW * sc), Math.round(WH * sc));
+  const lc = layer.getContext("2d");
+  if (lc) {
+    prepCtx(lc, true); lc.scale(sc, sc); lc.lineJoin = "round"; lc.lineCap = "round";
+    realPolyline(lc, 0); lc.strokeStyle = REAL.dirt; lc.lineWidth = PATH_W + 2; lc.stroke();
+    lc.globalCompositeOperation = "source-atop";
+    realTexture(lc, WW, WH, 0.7, 0.26, "multiply", 11, 5);
+    lc.globalCompositeOperation = "source-atop";
+    realTexture(lc, WW, WH, 2.2, 0.25, "overlay", 71, 13);
+    lc.globalCompositeOperation = "source-atop";
+    // darker, compacted edges and lighter dusty crown
+    for (const off of [-(PATH_W / 2), PATH_W / 2]) { realPolyline(lc, off); lc.strokeStyle = "rgba(80,56,30,0.22)"; lc.lineWidth = 7; lc.stroke(); }
+    // wheel ruts with a lit lip
+    for (const off of [-10, 10]) {
+      realPolyline(lc, off); lc.strokeStyle = "rgba(96,70,40,0.26)"; lc.lineWidth = 7; lc.stroke();
+      realPolyline(lc, off - 3.5); lc.strokeStyle = "rgba(240,222,180,0.22)"; lc.lineWidth = 1.6; lc.stroke();
+    }
+    realPolyline(lc, 0); lc.strokeStyle = "rgba(200,180,140,0.14)"; lc.lineWidth = 9; lc.stroke();
+    // sparse grass on the hump between the ruts
+    lc.strokeStyle = "rgba(92,112,52,0.55)"; lc.lineWidth = 0.7; lc.beginPath();
+    const rng = mulberry(707);
+    for (let i = 0; i < 520; i++) {
+      const d = rng() * PLEN, p = posAt(d), q = posAt(Math.min(PLEN, d + 2));
+      let nx = -(q.y - p.y), ny = q.x - p.x; const L = Math.hypot(nx, ny) || 1; nx /= L; ny /= L;
+      const o = (rng() - 0.5) * 6, x = p.x + nx * o, y = p.y + ny * o, hh = 2 + rng() * 3;
+      lc.moveTo(x, y); lc.lineTo(x + (rng() - 0.5) * 2, y - hh);
+    }
+    lc.stroke();
+    // pebbles and clods
+    for (let i = 0; i < 340; i++) {
+      const d = rng() * PLEN, p = posAt(d);
+      const x = p.x + (rng() - 0.5) * PATH_W * 0.9, y = p.y + (rng() - 0.5) * PATH_W * 0.9, r = 0.6 + rng() * 1.8;
+      const g = lc.createRadialGradient(x - r * 0.35, y - r * 0.4, 0, x, y, r);
+      const base = rng() > 0.6 ? "#8a7f72" : rng() > 0.5 ? "#9c8a6c" : "#6e5a40";
+      g.addColorStop(0, mixHex(base, "#ffffff", 0.35)); g.addColorStop(1, mixHex(base, "#000000", 0.3));
+      lc.fillStyle = "rgba(40,28,14,0.25)"; lc.beginPath(); lc.ellipse(x + 0.6, y + 0.7, r, r * 0.7, 0, 0, Math.PI * 2); lc.fill();
+      lc.fillStyle = g; lc.beginPath(); lc.ellipse(x, y, r, r * 0.75, rng() * 3, 0, Math.PI * 2); lc.fill();
+    }
+    // keep every texture/rut/pebble strictly inside the track
+    lc.globalCompositeOperation = "destination-in";
+    realPolyline(lc, 0); lc.strokeStyle = "#000"; lc.lineWidth = PATH_W + 2; lc.stroke();
+    lc.globalCompositeOperation = "source-over";
+    c.drawImage(layer, 0, 0, WW, WH);
+  }
+  // grass creeping over the edges
+  const rng = mulberry(808);
+  c.lineCap = "round";
+  for (const col of ["#3e5a26", "#5a7a34", "#6e8c40"]) {
+    c.strokeStyle = col; c.lineWidth = 0.8; c.beginPath();
+    for (let i = 0; i < 700; i++) {
+      const d = rng() * PLEN, p = posAt(d), q = posAt(Math.min(PLEN, d + 2));
+      let nx = -(q.y - p.y), ny = q.x - p.x; const L = Math.hypot(nx, ny) || 1; nx /= L; ny /= L;
+      const side = rng() > 0.5 ? 1 : -1, o = side * (PATH_W / 2 - 2 + rng() * 6);
+      const x = p.x + nx * o, y = p.y + ny * o, hh = 3 + rng() * 5, lean = -side * (1 + rng() * 2);
+      c.moveTo(x, y); c.quadraticCurveTo(x + nx * lean * 0.5, y - hh * 0.6, x + nx * lean, y - hh);
+    }
+    c.stroke();
+  }
+}
+function realHill(c: CanvasRenderingContext2D): void {
+  const shape = (): void => {
+    c.beginPath(); c.moveTo(0, 0); c.lineTo(WW, 0); c.lineTo(WW, 70);
+    c.quadraticCurveTo(820, 128, 640, 100); c.quadraticCurveTo(480, 78, 300, 118); c.quadraticCurveTo(160, 142, 0, 96); c.closePath();
+  };
+  // upper meadow is a touch cooler and darker (further away, catching less light)
+  shape();
+  const g = c.createLinearGradient(0, 0, 0, 140);
+  g.addColorStop(0, "rgba(44,66,34,0.45)"); g.addColorStop(0.7, "rgba(60,84,40,0.22)"); g.addColorStop(1, "rgba(60,84,40,0.05)");
+  c.fillStyle = g; c.fill();
+  // soft shadow under the crest instead of an ink line
+  c.save(); shape(); c.clip();
+  c.lineJoin = "round";
+  for (const [wd, a] of [[22, 0.06], [12, 0.08], [5, 0.1]] as [number, number][]) {
+    c.beginPath(); c.moveTo(WW, 70); c.quadraticCurveTo(820, 128, 640, 100); c.quadraticCurveTo(480, 78, 300, 118); c.quadraticCurveTo(160, 142, 0, 96);
+    c.strokeStyle = "rgba(18,28,10," + a + ")"; c.lineWidth = wd; c.stroke();
+  }
+  c.restore();
+  c.beginPath(); c.moveTo(WW, 74); c.quadraticCurveTo(820, 132, 640, 104); c.quadraticCurveTo(480, 82, 300, 122); c.quadraticCurveTo(160, 146, 0, 100);
+  c.strokeStyle = "rgba(210,214,150,0.14)"; c.lineWidth = 3; c.stroke();
+  // the eroded dirt crease the swarm pours over
+  c.beginPath(); c.moveTo(80, 86); c.quadraticCurveTo(400, 60, 900, 78);
+  c.strokeStyle = "rgba(96,72,44,0.28)"; c.lineWidth = 6; c.lineCap = "round"; c.stroke();
+  c.strokeStyle = "rgba(60,42,24,0.3)"; c.lineWidth = 1.6; c.stroke();
+  // distant hedgerow along the very top
+  const rng = mulberry(55);
+  for (let i = 0; i < 46; i++) {
+    const x = rng() * WW, y = 4 + rng() * 14, r = 9 + rng() * 14;
+    const gg = c.createRadialGradient(x - r * 0.3, y - r * 0.35, 1, x, y, r);
+    gg.addColorStop(0, "rgba(96,122,58,0.9)"); gg.addColorStop(0.6, "rgba(52,74,34,0.9)"); gg.addColorStop(1, "rgba(30,44,22,0)");
+    c.fillStyle = gg; c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill();
+  }
+}
+/** A tilled bed: clipped furrows with light ridges, textured soil, soft margin. */
+function realSoilPatch(c: CanvasRenderingContext2D, x: number, y: number, rot: number, w: number, h: number): void {
+  c.save(); c.translate(x, y); c.rotate(rot);
+  const edge = c.createRadialGradient(0, 0, h * 0.6, 0, 0, w * 1.05);
+  edge.addColorStop(0, "rgba(84,62,40,0.22)"); edge.addColorStop(1, "rgba(84,62,40,0)");
+  c.save(); c.scale(1, h / w); c.fillStyle = edge; c.beginPath(); c.arc(0, 0, w * 1.05, 0, Math.PI * 2); c.fill(); c.restore();
+  c.beginPath(); c.ellipse(0, 0, w, h, 0, 0, Math.PI * 2); c.clip();
+  c.fillStyle = "rgba(106,78,52,0.5)"; c.fillRect(-w, -h, w * 2, h * 2);
+  for (let yy = -h; yy < h; yy += 5) {
+    c.fillStyle = "rgba(52,36,20,0.28)"; c.fillRect(-w, yy, w * 2, 2);
+    c.fillStyle = "rgba(200,170,120,0.12)"; c.fillRect(-w, yy + 2.4, w * 2, 1);
+  }
+  c.restore();
+}
+function realPond(c: CanvasRenderingContext2D): void {
+  const { x, y, r } = POND, ry = r * 0.78;
+  c.save(); c.translate(x, y);
+  // muddy bank fading into the grass
+  c.save(); c.scale(1, 0.8);
+  const bank = c.createRadialGradient(0, 0, r * 0.85, 0, 0, r * 1.32);
+  bank.addColorStop(0, "rgba(92,72,44,0.75)"); bank.addColorStop(0.5, "rgba(110,92,58,0.35)"); bank.addColorStop(1, "rgba(110,92,58,0)");
+  c.fillStyle = bank; c.beginPath(); c.arc(0, 0, r * 1.32, 0, Math.PI * 2); c.fill();
+  c.restore();
+  // water body: deep centre, shallow muddy-green rim
+  c.beginPath(); c.ellipse(0, 0, r, ry, 0, 0, Math.PI * 2);
+  c.save(); c.clip();
+  c.save(); c.scale(1, 0.78);
+  const wg = c.createRadialGradient(-r * 0.1, -r * 0.05, r * 0.05, 0, 0, r);
+  wg.addColorStop(0, "#1c3a40"); wg.addColorStop(0.55, "#29545a"); wg.addColorStop(0.86, "#47705e"); wg.addColorStop(1, "#6a7448");
+  c.fillStyle = wg; c.fillRect(-r, -r, r * 2, r * 2);
+  c.restore();
+  // sky reflection from the top-left, soft
+  const sk = c.createLinearGradient(-r, -ry, r * 0.4, ry * 0.6);
+  sk.addColorStop(0, "rgba(206,226,232,0.38)"); sk.addColorStop(0.45, "rgba(170,200,210,0.12)"); sk.addColorStop(1, "rgba(170,200,210,0)");
+  c.fillStyle = sk; c.fillRect(-r, -ry, r * 2, ry * 2);
+  // bank shadow on the far (top) edge
+  c.beginPath(); c.ellipse(0, ry * 0.18, r * 1.04, ry, 0, 0, Math.PI * 2); c.rect(r * 2, -ry * 2, -r * 4, ry * 4);
+  c.fillStyle = "rgba(10,22,18,0.35)"; c.fill("evenodd");
+  // faint ripple rings
+  c.strokeStyle = "rgba(220,240,240,0.13)"; c.lineWidth = 0.7;
+  for (const [cx, cy, rr2] of [[-14, 6, 9], [-14, 6, 15], [18, -10, 6], [18, -10, 11]] as [number, number, number][]) { c.beginPath(); c.ellipse(cx, cy, rr2, rr2 * 0.55, 0, 0, Math.PI * 2); c.stroke(); }
+  c.restore();
+  // wet edge highlight
+  c.beginPath(); c.ellipse(0, 0, r, ry, 0, 0.15, Math.PI - 0.15); c.strokeStyle = "rgba(230,236,210,0.22)"; c.lineWidth = 1.2; c.stroke();
+  // lily pads with a notch and veins
+  for (const p of [{ x: -18, y: 8, s: 10, a: 0.4 }, { x: 16, y: -6, s: 8, a: 2.2 }, { x: 6, y: 18, s: 7, a: 4 }, { x: -30, y: -12, s: 6, a: 1.2 }]) {
+    c.save(); c.translate(p.x, p.y); c.rotate(p.a);
+    c.fillStyle = "rgba(8,20,14,0.35)"; c.beginPath(); c.ellipse(1.2, 1.4, p.s, p.s * 0.8, 0, 0, Math.PI * 2); c.fill();
+    const lg = c.createRadialGradient(-p.s * 0.3, -p.s * 0.3, 0, 0, 0, p.s);
+    lg.addColorStop(0, "#7a9c4a"); lg.addColorStop(1, "#3a5a26");
+    c.fillStyle = lg; c.beginPath(); c.moveTo(0, 0); c.ellipse(0, 0, p.s, p.s * 0.8, 0, 0.32, Math.PI * 2 - 0.05); c.closePath(); c.fill();
+    c.strokeStyle = "rgba(190,210,140,0.35)"; c.lineWidth = 0.5; c.beginPath();
+    for (let k = 0; k < 6; k++) { const a = 0.6 + k * 0.95; c.moveTo(0, 0); c.lineTo(Math.cos(a) * p.s * 0.85, Math.sin(a) * p.s * 0.68); }
+    c.stroke();
+    c.restore();
+  }
+  // a single water lily
+  c.fillStyle = "rgba(250,244,236,0.95)";
+  for (let k = 0; k < 7; k++) { const a = k * 0.9; c.beginPath(); c.ellipse(-16 + Math.cos(a) * 2.2, 6 + Math.sin(a) * 1.8, 2.2, 1.1, a, 0, Math.PI * 2); c.fill(); }
+  c.fillStyle = "#e8c050"; c.beginPath(); c.arc(-16, 6, 1.1, 0, Math.PI * 2); c.fill();
+  // reeds and cattails on the bank
+  const rng = mulberry(66);
+  for (const p of [{ x: -50, y: -18 }, { x: 46, y: 14 }, { x: -38, y: 28 }, { x: 30, y: -34 }]) {
+    for (let k = 0; k < 9; k++) {
+      const bx = p.x + (rng() - 0.5) * 10, by = p.y + (rng() - 0.5) * 6, hh = 12 + rng() * 12, lean = (rng() - 0.5) * 8;
+      c.strokeStyle = "rgba(20,30,12,0.25)"; c.lineWidth = 1; c.beginPath(); c.moveTo(bx + 1, by + 1); c.quadraticCurveTo(bx + lean * 0.4 + 3, by - hh * 0.4 + 2, bx + lean + 4, by - hh + 3); c.stroke();
+      c.strokeStyle = k % 3 ? "#5e7a34" : "#86964c"; c.lineWidth = 0.9; c.beginPath(); c.moveTo(bx, by); c.quadraticCurveTo(bx + lean * 0.4, by - hh * 0.6, bx + lean, by - hh); c.stroke();
+      if (k % 3 === 0) {
+        c.save(); c.translate(bx + lean * 0.85, by - hh * 0.85); c.rotate(Math.atan2(lean, hh));
+        const cg = c.createLinearGradient(-1.6, 0, 1.6, 0); cg.addColorStop(0, "#8a5a34"); cg.addColorStop(1, "#4a2c16");
+        c.fillStyle = cg; c.beginPath(); c.ellipse(0, 0, 1.6, 4.2, 0, 0, Math.PI * 2); c.fill();
+        c.restore();
+      }
+    }
+  }
+  c.restore();
+}
+/** Corrugated, weathered metal barn roof seen from above, with a planked south wall and soft AO. */
+function realBarn(c: CanvasRenderingContext2D): void {
+  const { x, y, w, h } = BARN;
+  const rx = x + 6, ry = y + 10, rw = w - 12, rh = h - 40, ridge = ry + rh * 0.46;
+  // soft cast shadow down-right (sun is top-left)
+  for (let i = 0; i < 6; i++) { c.fillStyle = "rgba(14,20,8,0.07)"; c.beginPath(); rr(c, rx + 4 + i * 2.2, ry + 6 + i * 2.2, rw, rh + 26, 6 + i * 2); c.fill(); }
+  // south wall (barn red boards) — the bit of wall you see under the eave
+  const wy = ry + rh, wh = 24;
+  const wall = c.createLinearGradient(0, wy, 0, wy + wh);
+  wall.addColorStop(0, "#5a1e16"); wall.addColorStop(0.25, "#8e3426"); wall.addColorStop(1, "#7a2c20");
+  c.fillStyle = wall; c.fillRect(rx + 4, wy, rw - 8, wh);
+  c.save(); c.beginPath(); c.rect(rx + 4, wy, rw - 8, wh); c.clip();
+  realTexture(c, WW, WH, 0.35, 0.3, "multiply", 3, 9);
+  c.strokeStyle = "rgba(40,10,6,0.45)"; c.lineWidth = 0.7;
+  for (let xx = rx + 8; xx < rx + rw - 4; xx += 5) { c.beginPath(); c.moveTo(xx, wy); c.lineTo(xx, wy + wh); c.stroke(); }
+  c.restore();
+  // barn door with white trim and X brace
+  const dx = x + w * 0.38, dw = w * 0.24;
+  c.fillStyle = "#6e261c"; c.fillRect(dx, wy + 2, dw, wh - 2);
+  c.strokeStyle = "rgba(236,228,210,0.9)"; c.lineWidth = 1.4;
+  c.strokeRect(dx + 0.7, wy + 2.7, dw - 1.4, wh - 3.4);
+  c.beginPath(); c.moveTo(dx + 1, wy + 3); c.lineTo(dx + dw - 1, wy + wh - 1); c.moveTo(dx + dw - 1, wy + 3); c.lineTo(dx + 1, wy + wh - 1); c.moveTo(dx + dw / 2, wy + 3); c.lineTo(dx + dw / 2, wy + wh - 1); c.stroke();
+  // eave shadow on the wall
+  const ev = c.createLinearGradient(0, wy, 0, wy + 7); ev.addColorStop(0, "rgba(0,0,0,0.45)"); ev.addColorStop(1, "rgba(0,0,0,0)");
+  c.fillStyle = ev; c.fillRect(rx + 4, wy, rw - 8, 7);
+  // roof planes: the north plane faces away from the sun a little
+  c.save(); c.beginPath(); rr(c, rx, ry, rw, rh, 3); c.clip();
+  const n = c.createLinearGradient(0, ry, 0, ridge); n.addColorStop(0, "#7a2a20"); n.addColorStop(1, "#9a3a2a");
+  c.fillStyle = n; c.fillRect(rx, ry, rw, ridge - ry);
+  const sgr = c.createLinearGradient(0, ridge, 0, ry + rh); sgr.addColorStop(0, "#b8503a"); sgr.addColorStop(1, "#8e3626");
+  c.fillStyle = sgr; c.fillRect(rx, ridge, rw, ry + rh - ridge);
+  // corrugation: alternating lit/shaded ribs
+  for (let xx = rx + 2; xx < rx + rw; xx += 4) {
+    c.fillStyle = "rgba(255,226,200,0.10)"; c.fillRect(xx, ry, 1.2, rh);
+    c.fillStyle = "rgba(30,6,2,0.18)"; c.fillRect(xx + 1.8, ry, 1.2, rh);
+  }
+  // rust, dirt and weathering
+  realTexture(c, WW, WH, 0.5, 0.45, "multiply", 51, 17);
+  realTexture(c, WW, WH, 1.6, 0.25, "overlay", 9, 33);
+  const rng = mulberry(31);
+  for (let i = 0; i < 14; i++) {
+    const sx = rx + rng() * rw, sy = ry + rng() * rh * 0.8, len = 10 + rng() * 26;
+    const st = c.createLinearGradient(0, sy, 0, sy + len); st.addColorStop(0, "rgba(90,40,14,0.35)"); st.addColorStop(1, "rgba(90,40,14,0)");
+    c.fillStyle = st; c.fillRect(sx, sy, 1.5 + rng() * 2, len);
+  }
+  // overlapping panel seams
+  c.strokeStyle = "rgba(40,10,6,0.35)"; c.lineWidth = 0.8;
+  for (let i = 1; i < 4; i++) { const yy = ry + (rh * i) / 4 + (i === 2 ? 4 : 0); c.beginPath(); c.moveTo(rx, yy); c.lineTo(rx + rw, yy); c.stroke(); }
+  c.restore();
+  // galvanised ridge cap
+  const cap = c.createLinearGradient(0, ridge - 4, 0, ridge + 4);
+  cap.addColorStop(0, "#8a9096"); cap.addColorStop(0.45, "#d8dde0"); cap.addColorStop(1, "#5a6066");
+  c.fillStyle = cap; c.fillRect(rx + 1, ridge - 3.5, rw - 2, 7);
+  // eave edge
+  c.strokeStyle = "rgba(30,8,4,0.55)"; c.lineWidth = 1; c.beginPath(); rr(c, rx, ry, rw, rh, 3); c.stroke();
+  // weather vane with its own shadow
+  const vx = x + w * 0.5, vy = ridge;
+  c.strokeStyle = "rgba(10,14,6,0.3)"; c.lineWidth = 1.4; c.beginPath(); c.moveTo(vx + 3, vy + 3); c.lineTo(vx + 15, vy - 1); c.stroke();
+  c.strokeStyle = "#2a2a2a"; c.lineWidth = 1.2; c.beginPath(); c.moveTo(vx - 10, vy - 6); c.lineTo(vx + 10, vy - 6); c.moveTo(vx, vy); c.lineTo(vx, vy - 12); c.stroke();
+  c.fillStyle = "#2a2a2a"; c.beginPath(); c.moveTo(vx + 10, vy - 6); c.lineTo(vx + 6, vy - 8.5); c.lineTo(vx + 6, vy - 3.5); c.closePath(); c.fill();
+  c.beginPath(); c.moveTo(vx - 10, vy - 6); c.lineTo(vx - 13, vy - 9); c.lineTo(vx - 8, vy - 6); c.lineTo(vx - 13, vy - 3); c.closePath(); c.fill();
+}
+function realTractor(c: CanvasRenderingContext2D, x: number, y: number): void {
+  castShadow(c, x + 5, y + 8, 30, 14, 0.42);
+  c.save(); c.translate(x, y); c.rotate(-0.25);
+  const tire = (tx: number, ty: number, tw: number, th: number): void => {
+    const g = c.createLinearGradient(tx - tw / 2, 0, tx + tw / 2, 0);
+    g.addColorStop(0, "#1a1a18"); g.addColorStop(0.5, "#3a3a36"); g.addColorStop(1, "#121210");
+    c.fillStyle = g; c.beginPath(); rr(c, tx - tw / 2, ty - th / 2, tw, th, 3); c.fill();
+    c.strokeStyle = "rgba(120,120,110,0.35)"; c.lineWidth = 0.7;
+    for (let k = -th / 2 + 1.5; k < th / 2; k += 2.4) { c.beginPath(); c.moveTo(tx - tw / 2 + 0.8, ty + k); c.lineTo(tx + tw / 2 - 0.8, ty + k + 1); c.stroke(); }
+  };
+  tire(-14, -13, 9, 13); tire(-14, 13, 9, 13); tire(13, -10, 6, 8); tire(13, 10, 6, 8);
+  // chassis & hood
+  const body = c.createLinearGradient(0, -9, 0, 9);
+  body.addColorStop(0, "#e06a4e"); body.addColorStop(0.35, "#c23a26"); body.addColorStop(1, "#7a1c12");
+  c.fillStyle = body; c.beginPath(); rr(c, -6, -6, 26, 12, 4); c.fill();
+  c.fillStyle = "rgba(255,240,220,0.35)"; c.fillRect(-4, -4.6, 22, 1.4);
+  c.strokeStyle = "rgba(40,10,6,0.5)"; c.lineWidth = 0.6;
+  for (let k = 8; k < 19; k += 2.4) { c.beginPath(); c.moveTo(k, -5); c.lineTo(k, 5); c.stroke(); }
+  // rear fenders and cab floor
+  c.fillStyle = body; c.beginPath(); rr(c, -21, -9, 15, 18, 3); c.fill();
+  c.fillStyle = "#2a2622"; c.beginPath(); rr(c, -17, -4, 7, 8, 2); c.fill();
+  c.fillStyle = "#4a3a2a"; c.beginPath(); rr(c, -19, -3, 4, 6, 1.5); c.fill();
+  // exhaust stack & air intake
+  c.fillStyle = "#1a1a1a"; c.beginPath(); c.arc(4, -3, 1.8, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "rgba(255,255,255,0.3)"; c.beginPath(); c.arc(3.5, -3.5, 0.6, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "#c8c0a8"; c.beginPath(); c.arc(9, 3, 1.4, 0, Math.PI * 2); c.fill();
+  c.restore();
+}
+function realHay(c: CanvasRenderingContext2D, x: number, y: number, rot: number): void {
+  c.save(); c.translate(x, y); c.rotate(rot);
+  castShadow(c, 4, 6, 19, 12, 0.48);
+  c.save(); c.beginPath(); rr(c, -16, -10, 32, 20, 4); c.clip();
+  const g = c.createLinearGradient(-10, -12, 8, 12);
+  g.addColorStop(0, "#e6cc84"); g.addColorStop(0.5, "#c8a656"); g.addColorStop(1, "#8e7032");
+  c.fillStyle = g; c.fillRect(-16, -10, 32, 20);
+  const rng = mulberry(Math.round(x * 7 + y));
+  const straw = ["rgba(240,220,150,0.8)", "rgba(196,160,80,0.75)", "rgba(150,114,48,0.7)", "rgba(250,236,180,0.6)"];
+  c.lineWidth = 0.55; c.lineCap = "round";
+  for (let s = 0; s < straw.length; s++) {
+    c.strokeStyle = straw[s]; c.beginPath();
+    for (let i = 0; i < 26; i++) { const sy = -10 + rng() * 20, sx = -17 + rng() * 10, len = 10 + rng() * 20, a = (rng() - 0.5) * 0.25; c.moveTo(sx, sy); c.lineTo(sx + Math.cos(a) * len, sy + Math.sin(a) * len); }
+    c.stroke();
+  }
+  // twine and ambient occlusion along the bottom/right
+  c.strokeStyle = "rgba(90,58,28,0.6)"; c.lineWidth = 0.9;
+  for (const tx of [-6, 6]) { c.beginPath(); c.moveTo(tx, -10); c.lineTo(tx + 0.6, 10); c.stroke(); }
+  const ao = c.createLinearGradient(0, 3, 0, 10); ao.addColorStop(0, "rgba(40,28,8,0)"); ao.addColorStop(1, "rgba(40,28,8,0.35)");
+  c.fillStyle = ao; c.fillRect(-16, 3, 32, 7);
+  c.restore();
+  // loose straw on the ground
+  c.strokeStyle = "rgba(220,196,120,0.7)"; c.lineWidth = 0.5; c.beginPath();
+  for (let i = 0; i < 10; i++) { const a = rng() * Math.PI * 2, d = 17 + rng() * 5; c.moveTo(Math.cos(a) * d, Math.sin(a) * d * 0.7); c.lineTo(Math.cos(a) * d + (rng() - 0.5) * 6, Math.sin(a) * d * 0.7 + (rng() - 0.5) * 3); }
+  c.stroke();
+  c.restore();
+}
+function realFence(c: CanvasRenderingContext2D, x1: number, y1: number, x2: number, y2: number): void {
+  const n = Math.max(2, Math.round(dist(x1, y1, x2, y2) / 28));
+  c.lineCap = "round";
+  // rail shadows, then two weathered rails
+  c.strokeStyle = "rgba(16,22,8,0.22)"; c.lineWidth = 3; c.beginPath(); c.moveTo(x1 + 3, y1 + 4); c.lineTo(x2 + 3, y2 + 4); c.stroke();
+  for (const [off, col] of [[-2, "#8a7458"], [2, "#7a6448"]] as [number, string][]) {
+    const vert = Math.abs(x2 - x1) < Math.abs(y2 - y1);
+    const ox = vert ? off : 0, oy = vert ? 0 : off;
+    c.strokeStyle = col; c.lineWidth = 2.2; c.beginPath(); c.moveTo(x1 + ox, y1 + oy); c.lineTo(x2 + ox, y2 + oy); c.stroke();
+    c.strokeStyle = "rgba(220,206,180,0.3)"; c.lineWidth = 0.6; c.beginPath(); c.moveTo(x1 + ox, y1 + oy - 0.6); c.lineTo(x2 + ox, y2 + oy - 0.6); c.stroke();
+  }
+  for (let i = 0; i <= n; i++) {
+    const u = i / n, x = x1 + (x2 - x1) * u, y = y1 + (y2 - y1) * u;
+    castShadow(c, x + 3, y + 4, 4, 3, 0.4);
+    const g = c.createRadialGradient(x - 1, y - 1, 0.3, x, y, 4);
+    g.addColorStop(0, "#b8a07c"); g.addColorStop(0.6, "#8a7052"); g.addColorStop(1, "#5a4630");
+    c.fillStyle = g; c.beginPath(); c.arc(x, y, 3.4, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = "rgba(70,52,30,0.55)"; c.lineWidth = 0.4;
+    c.beginPath(); c.arc(x, y, 1.6, 0, Math.PI * 2); c.stroke();
+    c.beginPath(); c.arc(x, y, 2.6, 0.5, 4.2); c.stroke();
+  }
+}
+/** Wooden board with grain and painted lettering. */
+function realSign(c: CanvasRenderingContext2D): void {
+  castShadow(c, 92, 236, 38, 10, 0.45);
+  const g = c.createLinearGradient(54, 212, 54, 242);
+  g.addColorStop(0, "#c8a678"); g.addColorStop(1, "#8a6a44");
+  c.fillStyle = g; c.beginPath(); rr(c, 54, 212, 66, 30, 2.5); c.fill();
+  c.save(); c.beginPath(); rr(c, 54, 212, 66, 30, 2.5); c.clip();
+  c.strokeStyle = "rgba(80,52,24,0.35)"; c.lineWidth = 0.5;
+  for (let i = 0; i < 9; i++) { const yy = 214 + i * 3.3; c.beginPath(); c.moveTo(54, yy); c.bezierCurveTo(74, yy + 1.4, 98, yy - 1.2, 120, yy + 0.6); c.stroke(); }
+  c.strokeStyle = "rgba(60,36,16,0.5)"; c.beginPath(); c.moveTo(54, 227); c.lineTo(120, 227); c.stroke();
+  c.restore();
+  c.fillStyle = "#3a2614"; c.font = "bold 11px Georgia, serif"; c.textAlign = "center"; c.textBaseline = "middle";
+  c.fillText("SOUTH", 87, 221); c.fillText("FIELD", 87, 234);
+  for (const nx of [58, 116]) for (const ny of [216, 238]) { c.fillStyle = "#4a4440"; c.beginPath(); c.arc(nx, ny, 0.9, 0, Math.PI * 2); c.fill(); }
+}
+function realWindmillBase(c: CanvasRenderingContext2D): void {
+  castShadow(c, 528, 100, 18, 10, 0.4);
+  c.fillStyle = "#9a948a"; c.beginPath(); rr(c, 510, 82, 24, 24, 2); c.fill();
+  realTexture(c, WW, WH, 0.4, 0.3, "multiply", 4, 4);
+  c.strokeStyle = "#5a5852"; c.lineWidth = 1.1;
+  c.beginPath(); c.moveTo(512, 84); c.lineTo(532, 104); c.moveTo(532, 84); c.lineTo(512, 104); c.stroke();
+  c.strokeStyle = "rgba(255,255,255,0.25)"; c.lineWidth = 0.6; c.strokeRect(510.5, 82.5, 23, 23);
+  const g = c.createRadialGradient(520, 72, 1, 522, 74, 9);
+  g.addColorStop(0, "#d8dcdc"); g.addColorStop(1, "#5a6064");
+  c.fillStyle = g; c.beginPath(); c.arc(522, 74, 7, 0, Math.PI * 2); c.fill();
+}
+/** Young hemp seen from above (serrated leaflet fans), cached per tone. */
+const REAL_TUFT: Record<string, HTMLCanvasElement> = {};
+function realTuftSprite(tone: number): HTMLCanvasElement {
+  const sc = spriteScale(), key = tone + "|" + sc;
+  const hit = REAL_TUFT[key];
+  if (hit) return hit;
+  const S = 40, cv = makeC(Math.round(S * sc), Math.round(S * sc)), c = cv.getContext("2d");
+  REAL_TUFT[key] = cv;
+  if (!c) return cv;
+  prepCtx(c, true); c.scale(sc, sc); c.translate(S / 2, S / 2);
+  const base = ["#4a6e2a", "#5a8232", "#68903a"][tone % 3];
+  const rng = mulberry(500 + tone);
+  const fans = 3;
+  for (let f = 0; f < fans; f++) {
+    const fa = (f / fans) * Math.PI * 2 + rng() * 0.6, fx = Math.cos(fa) * 3, fy = Math.sin(fa) * 3;
+    const n = 5 + (f % 2) * 2;
+    for (let i = 0; i < n; i++) {
+      const off = i - (n - 1) / 2, a = fa + off * 0.36, len = 10 + (1 - Math.abs(off) / n) * 6;
+      c.save(); c.translate(fx, fy); c.rotate(a + Math.PI / 2);
+      // shadow pass, then the leaflet with a light midrib
+      for (const pass of [0, 1]) {
+        c.save();
+        if (!pass) { c.translate(1.2, 1.4); c.fillStyle = "rgba(14,22,6,0.28)"; }
+        else { const g = c.createLinearGradient(0, 0, 0, -len); g.addColorStop(0, mixHex(base, "#10200a", 0.35)); g.addColorStop(1, mixHex(base, "#d8f0a0", 0.22)); c.fillStyle = g; }
+        c.beginPath(); c.moveTo(0, 0);
+        const w = len * 0.13;
+        for (let k = 1; k <= 5; k++) { const u = k / 5; c.lineTo(-w * Math.sin(Math.PI * Math.pow(u, 0.7)) * (k % 2 ? 1 : 0.75), -u * len); }
+        for (let k = 4; k >= 1; k--) { const u = k / 5; c.lineTo(w * Math.sin(Math.PI * Math.pow(u, 0.7)) * (k % 2 ? 1 : 0.75), -u * len); }
+        c.closePath(); c.fill();
+        c.restore();
+      }
+      c.strokeStyle = "rgba(220,240,180,0.35)"; c.lineWidth = 0.35; c.beginPath(); c.moveTo(0, -1); c.lineTo(0, -len * 0.85); c.stroke();
+      c.restore();
+    }
+  }
+  const core = c.createRadialGradient(0, 0, 0, 0, 0, 3);
+  core.addColorStop(0, "#9ab860"); core.addColorStop(1, "rgba(60,90,30,0)");
+  c.fillStyle = core; c.beginPath(); c.arc(0, 0, 3, 0, Math.PI * 2); c.fill();
+  return cv;
+}
+function realTuft(c: CanvasRenderingContext2D, x: number, y: number, phase: number, tone: number, size = 1): void {
+  const spr = realTuftSprite(tone);
+  c.save(); c.translate(x, y); c.rotate(Math.sin(phase) * 0.08 + tone * 1.7);
+  castShadow(c, 2, 3, 9 * size, 6 * size, 0.16);
+  c.drawImage(spr, -20 * size, -20 * size, 40 * size, 40 * size);
+  c.restore();
+}
+function drawFarmBgReal(c: CanvasRenderingContext2D): void {
+  realGround(c, WW, WH, 4, grassOk);
+  realHill(c);
+  const rng = mulberry(4);
+  for (let i = 0; i < 16; i++) {
+    const x = 40 + rng() * 900, y = 160 + rng() * 580, rot = rng() * 0.6 - 0.3;
+    if (!cropAllowed(x, y)) continue;
+    realSoilPatch(c, x, y, rot, 46, 16);
+  }
+  realPath(c);
+  // a few wildflowers, clover and pebbles in natural colours
+  const r2 = mulberry(33);
+  for (let i = 0; i < 70; i++) {
+    const x = 16 + r2() * (WW - 32), y = 24 + r2() * (WH - 36);
+    if (!grassOk(x, y)) continue;
+    const col = ["#f4efe2", "#e8d470", "#c8a0d8", "#f8f4ee"][i % 4];
+    c.fillStyle = "rgba(20,30,10,0.25)"; c.beginPath(); c.arc(x + 0.8, y + 0.8, 1.8, 0, Math.PI * 2); c.fill();
+    c.fillStyle = col;
+    for (let k = 0; k < 5; k++) { const a = (k / 5) * Math.PI * 2 + i; c.beginPath(); c.ellipse(x + Math.cos(a) * 1.3, y + Math.sin(a) * 1.2, 1.1, 0.7, a, 0, Math.PI * 2); c.fill(); }
+    c.fillStyle = "#c89a20"; c.beginPath(); c.arc(x, y, 0.6, 0, Math.PI * 2); c.fill();
+  }
+  for (let i = 0; i < 60; i++) {
+    const x = 16 + r2() * (WW - 32), y = 24 + r2() * (WH - 36);
+    if (!grassOk(x, y)) continue;
+    const rad = 1.2 + r2() * 2.2;
+    const g = c.createRadialGradient(x - rad * 0.4, y - rad * 0.4, 0, x, y, rad);
+    g.addColorStop(0, "#c4bcae"); g.addColorStop(1, "#6a645a");
+    c.fillStyle = "rgba(20,26,10,0.3)"; c.beginPath(); c.ellipse(x + 0.8, y + 1, rad, rad * 0.7, 0, 0, Math.PI * 2); c.fill();
+    c.fillStyle = g; c.beginPath(); c.ellipse(x, y, rad, rad * 0.75, r2() * 3, 0, Math.PI * 2); c.fill();
+  }
+  realPond(c);
+  realBarn(c);
+  realTractor(c, 250, 155);
+  realHay(c, 390, 205, -0.3);
+  realHay(c, 428, 222, 0.4);
+  realHay(c, 362, 228, 0.1);
+  realFence(c, 16, HILL_H + 4, 220, HILL_H + 10);
+  realFence(c, 300, HILL_H - 2, 500, HILL_H + 6);
+  realFence(c, 18, 200, 18, 360);
+  realFence(c, 620, 30, 700, 30);
+  realFence(c, 980, 480, 980, 760);
+  realFence(c, 20, 780, 200, 780);
+  realWindmillBase(c);
+  realSign(c);
+}
+function drawCropLayerReal(c: CanvasRenderingContext2D, frame: number): void {
+  const rng = mulberry(21);
+  let n = 0;
+  for (let i = 0; i < 220 && n < 120; i++) {
+    const x = 30 + rng() * 940, y = 130 + rng() * 640;
+    if (!cropAllowed(x, y)) continue;
+    n++;
+    realTuft(c, x, y, frame * 1.1 + n * 0.4, n % 3, 0.75 + (n % 5) * 0.08);
+  }
+}
+/** Warm late-afternoon grade baked into the farm (never over pests). */
+function realGrade(c: CanvasRenderingContext2D): void {
+  c.save(); c.globalCompositeOperation = "soft-light";
+  const g = c.createLinearGradient(0, 0, WW, WH);
+  g.addColorStop(0, "rgba(255,222,150,0.4)"); g.addColorStop(1, "rgba(70,90,110,0.12)");
+  c.fillStyle = g; c.fillRect(0, 0, WW, WH);
+  c.restore();
+}
+function drawGrassPadReal(c: CanvasRenderingContext2D, w: number, h: number): void {
+  realGround(c, w, h, 91, () => true, w);
+}
+/** Ambient occlusion where a defender meets the ground. */
+function realContactShadow(c: CanvasRenderingContext2D): void {
+  castShadow(c, 3, 9, 19, 9, 0.3);
+  castShadow(c, 1, 6, 11, 5, 0.25);
+}
+function drawPlaneReal(c: CanvasRenderingContext2D, p: Plane): void {
+  c.save(); c.translate(p.x + 10, p.y + 26); c.rotate(p.ang);
+  c.globalAlpha = 0.3; castShadow(c, 0, 0, 30, 12, 0.9); c.globalAlpha = 1;
+  c.restore();
+  c.save(); c.translate(p.x, p.y); c.rotate(p.ang + Math.sin(p.x * 0.025) * 0.05);
+  // wings (leading edge lit)
+  const wg = c.createLinearGradient(-6, 0, 6, 0);
+  wg.addColorStop(0, "#b89a2a"); wg.addColorStop(0.6, "#e8cc54"); wg.addColorStop(1, "#fff0a0");
+  c.fillStyle = wg; c.beginPath(); rr(c, -5, -20, 11, 40, 2.5); c.fill();
+  c.strokeStyle = "rgba(60,44,10,0.5)"; c.lineWidth = 0.5;
+  c.beginPath(); c.moveTo(-3.5, -18); c.lineTo(-3.5, -7); c.moveTo(-3.5, 7); c.lineTo(-3.5, 18); c.stroke();
+  // tailplane
+  c.fillStyle = wg; c.beginPath(); rr(c, -21, -7, 5, 14, 1.5); c.fill();
+  // fuselage
+  const fg = c.createLinearGradient(0, -5, 0, 5);
+  fg.addColorStop(0, "#fff2a8"); fg.addColorStop(0.45, "#e2c044"); fg.addColorStop(1, "#8a6a14");
+  c.fillStyle = fg; c.beginPath(); c.ellipse(0, 0, 22, 4.6, 0, 0, Math.PI * 2); c.fill();
+  // engine cowl and canopy
+  const eg = c.createLinearGradient(12, -4, 12, 4); eg.addColorStop(0, "#9aa0a4"); eg.addColorStop(0.5, "#e0e4e6"); eg.addColorStop(1, "#4a5054");
+  c.fillStyle = eg; c.beginPath(); c.ellipse(16, 0, 6, 4, 0, 0, Math.PI * 2); c.fill();
+  const cg = c.createLinearGradient(-2, -3, 4, 3); cg.addColorStop(0, "#d8f0f8"); cg.addColorStop(0.5, "#5a8aa0"); cg.addColorStop(1, "#1a3040");
+  c.fillStyle = cg; c.beginPath(); c.ellipse(1, 0, 4.6, 2.8, 0, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "rgba(255,255,255,0.6)"; c.beginPath(); c.ellipse(0, -1.2, 1.8, 0.6, -0.2, 0, Math.PI * 2); c.fill();
+  // red stripe and spinning prop
+  c.fillStyle = "rgba(170,40,24,0.85)"; c.fillRect(-16, -0.8, 10, 1.6);
+  c.fillStyle = "rgba(220,220,214,0.3)"; c.beginPath(); c.ellipse(23, 0, 1.4, 9.5 + Math.sin(p.x * 0.9) * 0.8, 0, 0, Math.PI * 2); c.fill();
+  c.restore();
+}
+/** Joe's field sprite in the same painted style as drawJohnWorld (no outlines, soft shading). */
+function drawJoeWorldReal(c: CanvasRenderingContext2D, t: number, act: FarmAct): void {
+  c.save(); c.scale(1.5, 1.5);
+  castShadow(c, 3, 15, 13, 6, 0.42);
+  c.translate(0, 14); c.scale(1, 1 + Math.sin(t * 2.0) * 0.014); c.rotate(Math.sin(t * 0.6) * 0.02); c.translate(0, -14);
+  // boots & jeans
+  c.fillStyle = "#3a2616"; c.beginPath(); c.ellipse(-3.6, 13.6, 2.8, 1.8, -0.2, 0, Math.PI * 2); c.fill(); c.beginPath(); c.ellipse(3.6, 13.6, 2.8, 1.8, 0.2, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "#34465e"; c.fillRect(-4.6, 8, 3.6, 5.5); c.fillRect(1, 8, 3.6, 5.5);
+  // flannel shirt: green plaid with soft shading
+  c.save(); c.beginPath(); c.ellipse(0, 6, 10.5, 8.6, 0, 0, Math.PI * 2); c.clip();
+  const sh = c.createLinearGradient(-10, -2, 10, 14); sh.addColorStop(0, "#7a9a48"); sh.addColorStop(1, "#3a5424");
+  c.fillStyle = sh; c.fillRect(-11, -3, 22, 18);
+  c.fillStyle = "rgba(20,36,14,0.35)"; for (let k = -10; k < 11; k += 4) c.fillRect(k, -3, 1.4, 18);
+  c.fillStyle = "rgba(20,36,14,0.25)"; for (let k = -2; k < 15; k += 4) c.fillRect(-11, k, 22, 1.2);
+  c.fillStyle = "rgba(220,200,120,0.18)"; for (let k = -8; k < 11; k += 4) c.fillRect(k, -3, 0.5, 18);
+  const ao = c.createRadialGradient(-3, 2, 2, 0, 6, 11); ao.addColorStop(0, "rgba(255,255,230,0.12)"); ao.addColorStop(1, "rgba(0,0,0,0.3)");
+  c.fillStyle = ao; c.fillRect(-11, -3, 22, 18);
+  c.restore();
+  // head
+  const face = c.createRadialGradient(-2, -4.5, 1, 0, -2, 8.5);
+  face.addColorStop(0, "#f0c8a0"); face.addColorStop(1, "#b07a52");
+  c.fillStyle = face; c.beginPath(); c.arc(0, -2, 8, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "rgba(200,90,70,0.22)"; c.beginPath(); c.ellipse(-4.4, 0.2, 1.8, 1.1, 0, 0, Math.PI * 2); c.fill(); c.beginPath(); c.ellipse(4.4, 0.2, 1.8, 1.1, 0, 0, Math.PI * 2); c.fill();
+  // eyes & brows
+  const mad = act === "mean", blink = blinkAt(t, 31);
+  for (const sd of [-1, 1]) {
+    const ex = sd * 2.7, ey = -3;
+    if (blink) { c.strokeStyle = "#3a2214"; c.lineWidth = 0.7; c.beginPath(); c.moveTo(ex - 1.2, ey); c.lineTo(ex + 1.2, ey); c.stroke(); }
+    else {
+      c.fillStyle = "#f4ece0"; c.beginPath(); c.ellipse(ex, ey, 1.35, 1, 0, 0, Math.PI * 2); c.fill();
+      c.fillStyle = "#4a3420"; c.beginPath(); c.arc(ex + 0.15, ey + 0.05, 0.75, 0, Math.PI * 2); c.fill();
+      c.fillStyle = "#0e0a06"; c.beginPath(); c.arc(ex + 0.15, ey + 0.05, 0.35, 0, Math.PI * 2); c.fill();
+      c.fillStyle = "rgba(255,255,255,0.8)"; c.beginPath(); c.arc(ex - 0.2, ey - 0.3, 0.22, 0, Math.PI * 2); c.fill();
+    }
+    c.strokeStyle = "#5a3a1c"; c.lineWidth = 0.8;
+    c.beginPath(); c.moveTo(ex - 1.5 * sd, ey - 2.1 + (mad ? -0.6 : 0)); c.lineTo(ex + 1.4 * sd, ey - 2.1 + (mad ? 0.7 : -0.2)); c.stroke();
+  }
+  c.fillStyle = "rgba(150,90,60,0.5)"; c.beginPath(); c.ellipse(0.3, -0.6, 0.9, 1.2, 0, 0, Math.PI * 2); c.fill();
+  // mouth
+  const open = act === "sip" ? 0.35 : talkOpen(t, act === "talk");
+  if (open > 0.08) { c.fillStyle = "#5a2a1a"; c.beginPath(); c.ellipse(0, 2.6, 1.8, 0.4 + open * 1.4, 0, 0, Math.PI * 2); c.fill(); }
+  else { c.strokeStyle = "#7a3a24"; c.lineWidth = 0.75; c.beginPath(); if (mad) c.arc(0, 4.2, 2, Math.PI + 0.5, -0.5); else c.arc(0, 1.2, 2.2, 0.45, Math.PI - 0.45); c.stroke(); }
+  // straw hat: woven rings, shaded crown
+  const tip = act === "hat" ? -10 - Math.sin(t * 6) * 2 : 0, tilt = act === "hat" ? -0.35 : 0;
+  c.save(); c.translate(0, -6 + tip); c.rotate(tilt);
+  c.fillStyle = "rgba(30,20,6,0.25)"; c.beginPath(); c.ellipse(1, 4, 13.5, 5.4, 0, 0, Math.PI * 2); c.fill();
+  const brim = c.createRadialGradient(-3, 0, 2, 0, 2, 14); brim.addColorStop(0, "#f0d898"); brim.addColorStop(1, "#b08a40");
+  c.fillStyle = brim; c.beginPath(); c.ellipse(0, 2, 14, 6, 0, 0, Math.PI * 2); c.fill();
+  c.strokeStyle = "rgba(120,86,30,0.45)"; c.lineWidth = 0.4;
+  for (let k = 7; k < 14; k += 1.6) { c.beginPath(); c.ellipse(0, 2, k, k * 0.43, 0, 0, Math.PI * 2); c.stroke(); }
+  const crown = c.createLinearGradient(-6, -5, 6, 2); crown.addColorStop(0, "#f4dc9c"); crown.addColorStop(1, "#a8823a");
+  c.fillStyle = crown; c.beginPath(); rr(c, -6, -5, 12, 7, 2.5); c.fill();
+  c.fillStyle = "#6a4020"; c.fillRect(-6, 0.2, 12, 1.4);
+  c.restore();
+  // enamel mug
+  const sip = act === "sip";
+  c.save(); c.translate(sip ? 4 : 10, sip ? -2 : 8); c.rotate(sip ? -0.9 : 0.4);
+  const mg = c.createLinearGradient(-5, 0, 4, 0); mg.addColorStop(0, "#e8ecee"); mg.addColorStop(0.5, "#b8c0c6"); mg.addColorStop(1, "#6a7278");
+  c.fillStyle = mg; c.beginPath(); rr(c, -5, -4, 9, 8, 1.6); c.fill();
+  c.strokeStyle = "#8a9298"; c.lineWidth = 1.2; c.beginPath(); c.arc(5, 0, 2.6, -0.9, 0.9); c.stroke();
+  c.fillStyle = "#3a2410"; c.beginPath(); c.ellipse(-0.5, -3.3, 3.8, 0.9, 0, 0, Math.PI * 2); c.fill();
+  if (sip) { c.fillStyle = "rgba(240,240,236,0.35)"; c.beginPath(); c.ellipse(0, -7, 2.4, 1.4, 0, 0, Math.PI * 2); c.fill(); }
+  c.restore();
+  c.restore();
+}
+/** Moving cloud shadows sliding over the field, softer than white blobs. */
+function drawCloudsReal(c: CanvasRenderingContext2D, t: number): void {
+  for (const cl of [{ x: 80, y: 160, s: 1, v: 8 }, { x: 520, y: 520, s: 1.4, v: 5 }, { x: 860, y: 320, s: 0.9, v: 7 }]) {
+    const x = ((cl.x + t * cl.v) % (WW + 400)) - 200;
+    const g = c.createRadialGradient(x, cl.y, 10, x, cl.y, 150 * cl.s);
+    g.addColorStop(0, "rgba(18,30,24,0.10)"); g.addColorStop(1, "rgba(18,30,24,0)");
+    c.fillStyle = g; c.beginPath(); c.ellipse(x, cl.y, 150 * cl.s, 95 * cl.s, 0, 0, Math.PI * 2); c.fill();
+  }
+}
+function drawWindmillBladesReal(c: CanvasRenderingContext2D, t: number): void {
+  for (const pass of [0, 1]) {
+    c.save(); c.translate(522 + (pass ? 0 : 10), 74 + (pass ? 0 : 16)); c.rotate(t * 1.2);
+    for (let i = 0; i < 4; i++) {
+      c.rotate(Math.PI / 2);
+      if (!pass) { c.fillStyle = "rgba(14,22,8,0.16)"; c.fillRect(-5, 4, 10, 24); continue; }
+      const g = c.createLinearGradient(-6, 0, 6, 0); g.addColorStop(0, "#c8c2b2"); g.addColorStop(0.5, "#ece6d6"); g.addColorStop(1, "#9a9484");
+      c.fillStyle = g; c.fillRect(-5, 4, 10, 24);
+      c.strokeStyle = "rgba(70,62,50,0.55)"; c.lineWidth = 0.5;
+      for (let k = 8; k < 28; k += 3.2) { c.beginPath(); c.moveTo(-5, k); c.lineTo(5, k); c.stroke(); }
+      c.strokeStyle = "#6a6458"; c.lineWidth = 0.9; c.beginPath(); c.moveTo(0, 0); c.lineTo(0, 28); c.stroke();
+    }
+    if (pass) { const hg = c.createRadialGradient(-1.5, -1.5, 0.5, 0, 0, 5); hg.addColorStop(0, "#e8ecec"); hg.addColorStop(1, "#4a5054"); c.fillStyle = hg; c.beginPath(); c.arc(0, 0, 4.5, 0, Math.PI * 2); c.fill(); }
+    c.restore();
+  }
+}
+function drawPondShimmerReal(c: CanvasRenderingContext2D, t: number): void {
+  c.save(); c.lineCap = "round";
+  for (let k = 0; k < 6; k++) {
+    const ph = t * 0.9 + k * 1.7, a = 0.5 + 0.5 * Math.sin(ph);
+    const x = POND.x - 30 + ((k * 23) % 56), y = POND.y - 22 + ((k * 17) % 40) + Math.sin(ph * 0.7) * 2;
+    c.strokeStyle = "rgba(235,248,250," + (0.06 + a * 0.16).toFixed(3) + ")"; c.lineWidth = 0.9;
+    c.beginPath(); c.moveTo(x - 4 - a * 2, y); c.lineTo(x + 4 + a * 2, y); c.stroke();
+  }
+  c.restore();
 }
 
 /* ---------- enemies (top-down cartoon) ---------- */
@@ -2139,6 +2838,7 @@ function drawTowerSprite(c: CanvasRenderingContext2D, kind: TowerId, a: number, 
 }
 
 function drawPlane(c: CanvasRenderingContext2D, p: Plane): void {
+  if (SETTINGS.hd) { drawPlaneReal(c, p); return; }
   // flyover shadow first
   c.save();
   c.translate(p.x + 8, p.y + 22);
@@ -2163,6 +2863,7 @@ function drawPlane(c: CanvasRenderingContext2D, p: Plane): void {
 type FarmAct = "idle" | "talk" | "hat" | "sip" | "mean";
 function drawFarmhand(c: CanvasRenderingContext2D, who: "john" | "joe", t: number, act: FarmAct = "idle"): void {
   if (who === "john") { drawJohnWorld(c, t, act); return; }
+  if (SETTINGS.hd) { drawJoeWorldReal(c, t, act); return; }
   c.save(); c.scale(1.5, 1.5);
   castShadow(c, 3, 15, 13, 6, 0.4);
   c.translate(0, 14); c.scale(1, 1 + Math.sin(t * 2.0) * 0.014); c.rotate(Math.sin(t * 0.6) * 0.02); c.translate(0, -14);
@@ -2781,6 +3482,7 @@ function drawJoePortrait(c: CanvasRenderingContext2D, w: number, h: number, mean
 }
 
 function drawClouds(c: CanvasRenderingContext2D, t: number): void {
+  if (SETTINGS.hd) { drawCloudsReal(c, t); return; }
   const clouds = [
     { x: 80, y: 40, s: 1, v: 8 },
     { x: 420, y: 22, s: 1.3, v: 5 },
@@ -2795,6 +3497,7 @@ function drawClouds(c: CanvasRenderingContext2D, t: number): void {
 }
 
 function drawWindmillBlades(c: CanvasRenderingContext2D, t: number): void {
+  if (SETTINGS.hd) { drawWindmillBladesReal(c, t); return; }
   c.save(); c.translate(522, 74); c.rotate(t * 1.2);
   for (let i = 0; i < 4; i++) {
     c.rotate(Math.PI / 2);
@@ -2806,6 +3509,7 @@ function drawWindmillBlades(c: CanvasRenderingContext2D, t: number): void {
 }
 
 function drawPondShimmer(c: CanvasRenderingContext2D, t: number): void {
+  if (SETTINGS.hd) { drawPondShimmerReal(c, t); return; }
   c.globalAlpha = 0.35 + Math.sin(t * 2) * 0.12;
   oval(c, POND.x - 8 + Math.sin(t) * 3, POND.y - 6, 16, 6, "#c8f4ff", 0);
   c.globalAlpha = 0.25;
@@ -2872,7 +3576,7 @@ function ensureSprites(force = false): void {
     fc.scale(scale, scale);
     drawFarmBg(fc);
     drawCropLayer(fc, 1);
-    if (hd) drawSunlight(fc);
+    if (hd) { drawSunlight(fc); realGrade(fc); }
   }
   SPR.farm = farm;
   {
@@ -3684,7 +4388,7 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
   const oy = (cssH - WH * scale) / 2;
   c.setTransform(1, 0, 0, 1, 0, 0);
   c.clearRect(0, 0, cssW * dpr, cssH * dpr);
-  c.fillStyle = "#48b53a";
+  c.fillStyle = SETTINGS.hd ? REAL.grass : "#48b53a";
   c.fillRect(0, 0, cssW * dpr, cssH * dpr);
   const shx = (s.shake ? (Math.random() - 0.5) * 10 * s.shake : 0);
   const shy = (s.shake ? (Math.random() - 0.5) * 8 * s.shake : 0);
@@ -3722,11 +4426,16 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
     c.imageSmoothingEnabled = false;
   }
   // a handful of live swaying tufts (cheap); the field itself is prerendered
-  drawCropTuft(c, 200, 330, s.time * 2.2, "#4cd05a");
-  drawCropTuft(c, 360, 480, s.time * 2.2 + 1, "#2f9a32");
-  drawCropTuft(c, 700, 300, s.time * 2.2 + 2, "#7ae048");
-  drawCropTuft(c, 820, 620, s.time * 2.2 + 0.6, "#4cd05a");
-  drawCropTuft(c, 140, 700, s.time * 2.2 + 1.4, "#2f9a32");
+  if (SETTINGS.hd) {
+    realTuft(c, 200, 330, s.time * 2.2, 1); realTuft(c, 360, 480, s.time * 2.2 + 1, 0); realTuft(c, 700, 300, s.time * 2.2 + 2, 2);
+    realTuft(c, 820, 620, s.time * 2.2 + 0.6, 1); realTuft(c, 140, 700, s.time * 2.2 + 1.4, 0);
+  } else {
+    drawCropTuft(c, 200, 330, s.time * 2.2, "#4cd05a");
+    drawCropTuft(c, 360, 480, s.time * 2.2 + 1, "#2f9a32");
+    drawCropTuft(c, 700, 300, s.time * 2.2 + 2, "#7ae048");
+    drawCropTuft(c, 820, 620, s.time * 2.2 + 0.6, "#4cd05a");
+    drawCropTuft(c, 140, 700, s.time * 2.2 + 1.4, "#2f9a32");
+  }
   drawWindmillBlades(c, s.time);
   drawPondShimmer(c, s.time);
   drawClouds(c, s.time);
@@ -3813,6 +4522,7 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
     REND_ANG.set(tw.id, ra);
     c.translate(tw.x, tw.y);
     if (punch > 0) { const k = Math.sin(Math.PI * (punch / 0.32)) * 0.07; c.scale(1 + k, 1 - k * 0.7); }
+    if (SETTINGS.hd) realContactShadow(c);
     drawTowerSprite(c, tw.kind, tw.a, tw.b, s.time, punch, ra);
     c.restore();
     if (s.selected === tw.id) drawRange(c, tw.x, tw.y, statsFor(tw.kind, tw.a, tw.b).range, true);
