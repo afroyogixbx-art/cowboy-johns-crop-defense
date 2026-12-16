@@ -7,7 +7,7 @@ import type { CSSProperties, ChangeEvent, ReactNode } from "./grok";
    ============================================================ */
 
 type Screen = "title" | "help" | "play" | "paused" | "victory" | "defeat";
-type TowerId = "ladybug" | "neem" | "sticky" | "scarecrow" | "mantis" | "predatory" | "uv" | "duster" | "hummingbird" | "garlic";
+type TowerId = "ladybug" | "neem" | "sticky" | "scarecrow" | "mantis" | "predatory" | "uv" | "duster" | "hummingbird" | "garlic" | "martin";
 type Strain = "sativa" | "indica";
 type CropId = "clover" | "sativaCrop" | "indicaCrop";
 interface Crop { id: number; kind: CropId; x: number; y: number; born: number }
@@ -32,6 +32,8 @@ interface TStats {
   projectile: boolean; pSpeed: number; onPath: boolean; charges: number; planeCd: number; planeDmg: number; planeN: number;
   execute: number; stun: number; bounce: number; bonus: Partial<Record<EnemyId, number>>; instaSmall: boolean;
   spread: number; burn: number; camoDmg: number; permanent: boolean;
+  /** Only targets flying pests (Purple Martin House until Ground Swoop). */
+  airOnly: boolean;
 }
 interface Tower {
   id: number; kind: TowerId; x: number; y: number; a: number; b: number; tgt: TargetMode;
@@ -144,12 +146,17 @@ const TOWERS: TowerDef[] = [
       [{ name: "Frequent Runs", desc: "The plane comes around sooner.", cost: 340 }, { name: "Crop Cover", desc: "More drops, and they find mildew.", cost: 765 }, { name: "Carpet Run", desc: "Bombs the whole dirt path.", cost: 1870 }, { name: "Air Show", desc: "Two planes, very often.", cost: 4250 }],
       [{ name: "Payload", desc: "Heavier dust charges.", cost: 385 }, { name: "Bunker Buster", desc: "Bigger blasts that bite armor.", cost: 850 }, { name: "Tank Buster", desc: "Devastating vs shells and bosses.", cost: 2040 }, { name: "Harvest Moon", desc: "A massive, burning payload.", cost: 4760 }],
     ] },
-  { id: "hummingbird", name: "Hummingbird Feeder", short: "Hummer", cost: 320, role: "Sativa only. Quick, long-reaching jabs that catch flyers.", onPath: false, key: "9", color: "#d0405a", strain: "sativa",
+  { id: "martin", name: "Purple Martin House", short: "Martins", cost: 120, role: "Cheap anti-air. Martins only hunt flying pests — they ignore anything on the ground.", onPath: false, key: "9", color: "#5a4a9a",
+    paths: [
+      [{ name: "Bigger Colony", desc: "Martins dive 25% more often.", cost: 110 }, { name: "Second Gourd", desc: "Two martins hunt at once.", cost: 260 }, { name: "Dawn Patrol", desc: "Three martins and a wider sky.", cost: 640 }, { name: "Sky Sweep", desc: "Relentless, harder-hitting dives.", cost: 1600 }],
+      [{ name: "Sharp Beaks", desc: "+4 damage per dive.", cost: 130 }, { name: "Locust Hunters", desc: "Beaks punch through armor; extra damage to locusts.", cost: 300 }, { name: "Ground Swoop", desc: "Martins also snatch pests off the ground.", cost: 720 }, { name: "Raptor Martins", desc: "Huge dives that shred bosses.", cost: 1800 }],
+    ] },
+  { id: "hummingbird", name: "Hummingbird Feeder", short: "Hummer", cost: 320, role: "Sativa only. Quick, long-reaching jabs that catch flyers.", onPath: false, key: "0", color: "#d0405a", strain: "sativa",
     paths: [
       [{ name: "Nectar Rush", desc: "Jabs 25% faster.", cost: 190 }, { name: "Second Feeder", desc: "Two hummingbirds dart at once.", cost: 430 }, { name: "Hover Swarm", desc: "Three birds and a wider patrol.", cost: 1020 }, { name: "Sugar High", desc: "A blur of beaks — much faster, harder jabs.", cost: 2650 }],
       [{ name: "Keen Eyes", desc: "More range and a sharper beak.", cost: 210 }, { name: "Needle Beak", desc: "Pierces armor.", cost: 470 }, { name: "Glint Sight", desc: "Spots mildew.", cost: 1100 }, { name: "Ruby Throat", desc: "Huge reach and punishing jabs.", cost: 2900 }],
     ] },
-  { id: "garlic", name: "Garlic Smudge Pot", short: "Smudge Pot", cost: 320, role: "Indica only. Heavy, calming smoke slows and stings every pest nearby.", onPath: false, key: "9", color: "#8a8478", strain: "indica",
+  { id: "garlic", name: "Garlic Smudge Pot", short: "Smudge Pot", cost: 320, role: "Indica only. Heavy, calming smoke slows and stings every pest nearby.", onPath: false, key: "0", color: "#8a8478", strain: "indica",
     paths: [
       [{ name: "Deep Calm", desc: "The smoke slows pests harder and longer.", cost: 180 }, { name: "Heavy Haze", desc: "A wider cloud that reaches flying pests.", cost: 420 }, { name: "Drowsy Fog", desc: "Pests in the smoke nod off for a moment.", cost: 990 }, { name: "Couch Lock", desc: "A thick, lasting stupor.", cost: 2600 }],
       [{ name: "Pungent", desc: "Stronger, stinging smoke.", cost: 200 }, { name: "Sulfur Mix", desc: "Bites armor and lingers.", cost: 460 }, { name: "Wide Plume", desc: "A bigger cloud that finds mildew.", cost: 1080 }, { name: "Knockout Blend", desc: "A brutal, burning cloud.", cost: 2850 }],
@@ -197,7 +204,7 @@ const JOHN_TIPS = [
   "Tap a placed tower to upgrade, change its target, or sell it back for a full refund.",
   "Space starts the next wave. You can also hammer that Start Wave button.",
   "A half-pushed plan is still a plan. Place a couple towers before you open the gate.",
-  "If it flies, a regular nest can't catch it. UV Lamps, the Crop Duster, or the right upgrades will.",
+  "If it flies, a regular nest can't catch it. A cheap Purple Martin House, UV Lamps, the Crop Duster, or the right upgrades will.",
   "Mildew hides in plain sight. A UV Lamp lights it up, and a Beacon lets nearby towers see it too.",
   "Armored beetles shrug off light bites. Gunslingers, mantises, and iron mandibles crack shells.",
   "Caterpillars split when they drop. Finish the little ones or they'll sneak through.",
@@ -212,7 +219,7 @@ const JOHN_NEW: Partial<Record<EnemyId, string>> = {
   aphid: "Aphids comin' — quick little green meanies. They'll slip a slow nest if you aren't covering the bends.",
   beetle: "Armored beetles on the path. Light bites just bounce off that shell. Bring some punch.",
   caterpillar: "Split caterpillars. Squash one and two inchworms wriggle out. Don't celebrate early.",
-  gnat: "Fungus gnats in the air, farmhand. Regular nests can't jump that high — grab a lamp, a duster, or upgrade a gunslinger.",
+  gnat: "Fungus gnats in the air, farmhand. Regular nests can't jump that high — grab a Purple Martin House, a lamp, a duster, or upgrade a gunslinger.",
   mildew: "Powdery mildew — you can't hit what you can't see. A UV Lamp is the cure.",
   queen: "Mite Queen comin' through. She'll birth a stream of mites unless you put her down quick.",
   king: "That's the Locust Swarm King. Big, ugly, and he sheds flyers. Everything you've got, now.",
@@ -772,7 +779,7 @@ function baseStats(kind: TowerId): TStats {
   const z: TStats = {
     range: 90, rof: 0.7, dmg: 6, air: false, camo: false, pierce: 0, slow: 0, slowT: 0, cone: 0, targets: 1,
     detectAura: 0, dot: 0, dotT: 0, stacks: 1, splash: 0, projectile: false, pSpeed: 420, onPath: false, charges: 0,
-    planeCd: 0, planeDmg: 0, planeN: 0, execute: 0, stun: 0, bounce: 0, bonus: {}, instaSmall: false, spread: 0, burn: 0, camoDmg: 1, permanent: false,
+    planeCd: 0, planeDmg: 0, planeN: 0, execute: 0, stun: 0, bounce: 0, bonus: {}, instaSmall: false, spread: 0, burn: 0, camoDmg: 1, permanent: false, airOnly: false,
   };
   if (kind === "ladybug") { z.range = 92; z.rof = 0.7; z.dmg = 6; z.bonus = { mite: 1.6, aphid: 1.45, inchworm: 1.4 }; }
   if (kind === "neem") { z.range = 112; z.rof = 1.1; z.dmg = 3; z.slow = 0.3; z.slowT = 1.5; z.cone = 48; z.targets = 8; }
@@ -782,6 +789,7 @@ function baseStats(kind: TowerId): TStats {
   if (kind === "predatory") { z.range = 102; z.rof = 1.15; z.dmg = 1; z.dot = 5; z.dotT = 3.5; z.stacks = 1; }
   if (kind === "uv") { z.range = 126; z.rof = 0.5; z.dmg = 5; z.air = true; z.camo = true; z.camoDmg = 1.35; }
   if (kind === "duster") { z.range = 40; z.rof = 7; z.dmg = 10; z.air = true; z.planeCd = 7; z.planeDmg = 10; z.planeN = 8; z.splash = 28; }
+  if (kind === "martin") { z.range = 140; z.rof = 0.6; z.dmg = 8; z.air = true; z.airOnly = true; z.bonus = { gnat: 1.25, locust: 1.25 }; }
   if (kind === "hummingbird") { z.range = 150; z.rof = 0.34; z.dmg = 5; z.air = true; }
   if (kind === "garlic") { z.range = 82; z.rof = 1.6; z.dmg = 4; z.targets = 12; z.slow = 0.3; z.slowT = 1.6; }
   return z;
@@ -862,6 +870,15 @@ function statsForBase(kind: TowerId, a: number, b: number): TStats {
     if (B >= 2) { s.pierce = 6; s.splash = 38; }
     if (B >= 3) { s.planeDmg += 16; s.bonus = { beetle: 1.6, king: 1.5, queen: 1.3 }; }
     if (B >= 4) { s.planeDmg += 22; s.dot = 8; s.dotT = 2.5; s.splash = 46; }
+  } else if (kind === "martin") {
+    if (A >= 1) s.rof *= 0.75;
+    if (A >= 2) s.targets = 2;
+    if (A >= 3) { s.targets = 3; s.range += 20; }
+    if (A >= 4) { s.rof *= 0.7; s.dmg += 6; }
+    if (B >= 1) s.dmg += 4;
+    if (B >= 2) { s.pierce = 3; s.bonus = { gnat: 1.25, locust: 1.6, king: 1.2 }; }
+    if (B >= 3) s.airOnly = false;
+    if (B >= 4) { s.dmg += 14; s.bonus = { gnat: 1.25, locust: 1.6, king: 1.6, joe: 1.4 }; }
   } else if (kind === "hummingbird") {
     if (A >= 1) s.rof *= 0.75;
     if (A >= 2) s.targets = 2;
@@ -2938,6 +2955,47 @@ function drawGarlicTower(c: CanvasRenderingContext2D, a: number, b: number, t: n
   }
 }
 
+function drawMartinBird(c: CanvasRenderingContext2D, x: number, y: number, h: number, t: number, big: boolean): void {
+  c.save(); c.translate(x, y); c.rotate(h); if (big) c.scale(1.2, 1.2);
+  const flap = Math.sin(t * 13);
+  c.fillStyle = "#2a2450";
+  for (const sd of [-1, 1]) {
+    c.beginPath(); c.moveTo(1, 0); c.quadraticCurveTo(-2, sd * (5 + flap * 2.5), -7, sd * (6.5 + flap * 1.5)); c.quadraticCurveTo(-3, sd * 1.6, 1, 0); c.fill();
+  }
+  c.beginPath(); c.moveTo(-3.5, 0); c.lineTo(-8, -2.4); c.lineTo(-6.2, 0); c.lineTo(-8, 2.4); c.closePath(); c.fill();
+  c.beginPath(); c.ellipse(0, 0, 4.6, 2.1, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, 1, -1, 5, "#5a50a8", "#1e1840"); c.fill();
+  c.beginPath(); c.moveTo(4.4, -0.5); c.lineTo(6.2, 0); c.lineTo(4.4, 0.5); c.fillStyle = "#1a1410"; c.fill();
+  c.fillStyle = "#c8c0f0"; c.beginPath(); c.arc(3.2, -0.6, 0.55, 0, Math.PI * 2); c.fill();
+  c.restore();
+}
+
+/** Purple Martin House: a white multi-room bird house on a pole; martins circle it and dive at flying pests. */
+function drawMartinTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number, ang: number): void {
+  castShadow(c, 6, 10, 12, 6, 0.34);
+  c.fillStyle = goldGrad(c, -1, 0, 3, "#a8acb4", "#4a4c54"); c.fillRect(-1.5, -10, 3, 20);
+  c.beginPath(); c.ellipse(0, 9, 4, 1.6, 0, 0, Math.PI * 2); c.fillStyle = "#3a3c40"; c.fill();
+  c.fillStyle = goldGrad(c, -4, -17, 14, "#ffffff", "#b4b8c6"); c.fillRect(-10, -21, 20, 12);
+  c.strokeStyle = "rgba(40,40,70,0.5)"; c.lineWidth = 0.8; c.strokeRect(-10, -21, 20, 12);
+  c.fillStyle = "#d8dce6"; c.fillRect(-11, -15.6, 22, 1.2);
+  c.beginPath(); c.moveTo(-12, -21); c.lineTo(0, -27); c.lineTo(12, -21); c.closePath(); c.fillStyle = goldGrad(c, -3, -25, 10, "#8a6ad0", "#3e2a78"); c.fill(); c.stroke();
+  c.fillStyle = "#16121e";
+  for (const hx of [-5.5, 0, 5.5]) for (const hy of [-18.2, -12.2]) { c.beginPath(); c.arc(hx, hy, 1.6, 0, Math.PI * 2); c.fill(); }
+  if (a >= 2) {
+    for (const sd of [-1, 1]) { c.beginPath(); c.ellipse(sd * 13, -6, 3.2, 4, 0, 0, Math.PI * 2); c.fillStyle = goldGrad(c, sd * 12, -7, 4, "#f4eedc", "#b8a878"); c.fill(); c.fillStyle = "#16121e"; c.beginPath(); c.arc(sd * 13, -6, 1.1, 0, Math.PI * 2); c.fill(); }
+  }
+  const birds = 1 + (a >= 2 ? 1 : 0) + (a >= 3 ? 1 : 0);
+  for (let i = 0; i < birds; i++) {
+    const ph = t * 1.9 + i * (Math.PI * 2 / birds);
+    let x = Math.cos(ph) * 17, y = -24 + Math.sin(ph) * 6;
+    let head = ph + Math.PI / 2;
+    if (anim > 0 && i === 0) {
+      const dive = Math.sin(Math.PI * (anim / 0.32)) * 20;
+      x += Math.cos(ang) * dive; y += Math.sin(ang) * dive; head = ang;
+    }
+    drawMartinBird(c, x, y, head, t + i * 0.41, b >= 4);
+  }
+}
+
 function drawTowerSprite(c: CanvasRenderingContext2D, kind: TowerId, a: number, b: number, t = 0, anim = 0, ang = 0): void {
   if (kind === "ladybug") drawLadybugTower(c, a, b, t, anim, ang);
   else if (kind === "neem") drawNeemTower(c, a, b, t, anim, ang);
@@ -2949,6 +3007,7 @@ function drawTowerSprite(c: CanvasRenderingContext2D, kind: TowerId, a: number, 
   else if (kind === "duster") drawDusterTower(c, a, b, t);
   else if (kind === "hummingbird") drawHummingbirdTower(c, a, b, t, anim, ang);
   else if (kind === "garlic") drawGarlicTower(c, a, b, t, anim);
+  else if (kind === "martin") drawMartinTower(c, a, b, t, anim, ang);
 }
 
 function drawPlane(c: CanvasRenderingContext2D, p: Plane): void {
@@ -3864,6 +3923,7 @@ function enemyRevealed(s: Sim, e: Enemy): boolean {
 function canTarget(st: TStats, e: Enemy, detected: boolean): boolean {
   if (e.hp <= 0) return false;
   if (e.flying && !st.air) return false;
+  if (st.airOnly && !e.flying) return false;
   if (e.camo && !st.camo && !detected) return false;
   return true;
 }
@@ -4030,6 +4090,7 @@ function fireTower(s: Sim, tw: Tower, st: TStats): void {
       hurtWithStats(s, tw, st, e);
       if (tw.kind === "ladybug") addFx(s, tw.x, tw.y, "bug", "#e23a2c", 10, 0.3, tw.lastAng);
       else if (tw.kind === "hummingbird") addFx(s, e.x, e.y, "spark", "#f0e0ff", 6, 0.16);
+      else if (tw.kind === "martin") addFx(s, e.x, e.y, "spark", "#c8b8ff", 7, 0.18);
     }
   }
 }
@@ -4777,6 +4838,7 @@ const GOOD_VS: Record<TowerId, string> = {
   duster: "Blankets crowds along the path from the air, flyers too.",
   hummingbird: "Fast, long-reaching jabs that are great against flyers.",
   garlic: "Best at a bend where pests bunch up — it slows whole packs at once.",
+  martin: "The early answer to gnats and locusts. Useless on ground pests until Ground Swoop.",
 };
 function fmtS(n: number): string { return (Math.round(n * 100) / 100).toString(); }
 /** One plain line of key numbers for a tower at a given tier. */
@@ -4794,7 +4856,7 @@ function towerStatLine(kind: TowerId, a = 0, b = 0, withCost = true): string {
   if (st.slow > 0) parts.push("slows " + Math.round(st.slow * 100) + "%");
   if (st.stun > 0) parts.push("stuns");
   if (st.pierce > 0) parts.push("pierces armor");
-  parts.push(st.air ? "hits flyers" : "can't hit flyers");
+  parts.push(st.airOnly ? "flyers only" : st.air ? "hits flyers" : "can't hit flyers");
   if (st.camo) parts.push("sees mildew");
   return parts.filter(Boolean).join(" · ");
 }
@@ -4814,6 +4876,7 @@ function upgradeDeltaLine(kind: TowerId, a: number, b: number, path: 0 | 1): str
   if (s1.pierce > s0.pierce) out.push("armor pierce " + s1.pierce);
   if (s1.charges !== s0.charges && kind === "sticky") out.push(s1.permanent ? "never wears out" : "catches " + s0.charges + "→" + s1.charges);
   if (s1.air && !s0.air) out.push("now hits flyers");
+  if (s0.airOnly && !s1.airOnly) out.push("now hits ground pests too");
   if (s1.camo && !s0.camo) out.push("now sees mildew");
   return out.join(" · ");
 }
@@ -5276,7 +5339,7 @@ export default function CowboyJohnsCropDefense() {
         return;
       }
       const num = e.key;
-      const idx = "123456789".indexOf(num);
+      const idx = "1234567890-".indexOf(num);
       const vis = towersFor(s.strain);
       if (idx >= 0 && idx < vis.length) {
         const id = vis[idx].id;
@@ -5832,7 +5895,7 @@ export default function CowboyJohnsCropDefense() {
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Saving</h3>
       <p>The farm autosaves between waves on this device. Copy a save code from the menu if you want a backup or to move to another phone.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Keys</h3>
-      <p>1–9 select towers, Space starts a wave, F cycles 1× / 2× / 4×, Q / E upgrade path A / B, T cycles targeting, X or Shift+S sells, R asks to restart from wave 1, Esc pauses or backs out. The phone back button asks before leaving.</p>
+      <p>1–9 and 0 select towers, Space starts a wave, F cycles 1× / 2× / 4×, Q / E upgrade path A / B, T cycles targeting, X or Shift+S sells, R asks to restart from wave 1, Esc pauses or backs out. The phone back button asks before leaving.</p>
 
     </div>
   );

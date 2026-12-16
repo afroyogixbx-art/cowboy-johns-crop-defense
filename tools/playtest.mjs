@@ -60,6 +60,19 @@ async function newGame(page, strain = "sativa", crops = []) {
   await sleep(150);
 }
 
+/** Starts a game with the given strain and crops, skips story, ends planting (tests only). */
+async function beginV5(strain, crops, w = 844, h = 390) {
+  const { page, errs } = await open(w, h);
+  await tap(page, "new-game"); await sleep(250);
+  if (await has(page, "confirm-new")) await tap(page, "confirm-new");
+  for (let i = 0; i < 3; i++) { await api(page, "window.__CJCD.skipIntro()"); await tap(page, "skip-intro"); await tap(page, "skip-joe"); await sleep(120); }
+  await api(page, "window.__CJCD.pickStrain(" + JSON.stringify(strain) + ")");
+  for (const c of crops) await api(page, "window.__CJCD.plantCrop(" + JSON.stringify(c[0]) + "," + c[1] + "," + c[2] + ")");
+  await api(page, "window.__CJCD.finishPlanting()");
+  await api(page, "window.__CJCD.setWave(1)");
+  return { page, errs };
+}
+
 const SPOTS = [];
 for (let y = 60; y <= 760; y += 46) for (let x = 40; x <= 960; x += 46) SPOTS.push([x, y]);
 
@@ -412,6 +425,53 @@ try {
     await api(page, "window.__CJCD.bless(0)");
     check("Deep Roots adds 10 max health", (await api(page, "window.__CJCD.blessState()")).maxLives === ml0 + 10);
     check("blessings: no page errors", errs.length === 0, errs.join(" | "));
+    await page.browserContext().close();
+  }
+
+  console.log("v5: early anti-air (Purple Martin House)");
+  {
+    const { page, errs } = await beginV5("sativa", []);
+    await api(page, "window.__CJCD.setWave(2)");
+    await api(page, "window.__CJCD.cash(120)");
+    await tap(page, "shop-martin");
+    const txt = await page.$eval('[data-testid="info-panel"]', (el) => el.textContent || "").catch(() => "");
+    check("martin: in the shop at $120 with a flyers-only description", /Purple Martin House/.test(txt) && /\$120/.test(txt) && /flyers only/.test(txt), txt.slice(0, 160));
+    await api(page, "window.__CJCD.cancelPending()");
+    const pl = await api(page, "window.__CJCD.place('martin', 260, 300)");
+    const g = await api(page, "window.__CJCD.get()");
+    check("martin: affordable on wave 2 ($120 buys it)", pl === "ok" && g.cash === 0 && g.wave === 2, pl + " cash " + g.cash);
+    await api(page, "window.__CJCD.speed(4)");
+    const lives0 = g.lives;
+    await api(page, "window.__CJCD.spawn('gnat', 3, 120)");
+    await api(page, "window.__CJCD.spawn('beetle', 2, 140)");
+    const r = await page.evaluate(async () => {
+      const C = window.__CJCD; const seen = {}, hit = {}, miteHit = {};
+      const t0 = performance.now();
+      while (performance.now() - t0 < 25000) {
+        const d = C.dbg();
+        for (const e of d.enemies) { if (e.kind === "gnat") { seen[e.id] = 1; if (e.hp < e.max) hit[e.id] = 1; } if (e.kind === "beetle" && e.hp < e.max) miteHit[e.id] = 1; }
+        if (!d.enemies.length) break;
+        await new Promise((res) => setTimeout(res, 16));
+      }
+      return { seen: Object.keys(seen).length, hit: Object.keys(hit).length, miteHit: Object.keys(miteHit).length, left: C.dbg().enemies.length };
+    });
+    const g2 = await api(page, "window.__CJCD.get()");
+    check("martin: hits fungus gnats in the early waves", r.seen === 3 && r.hit === 3, JSON.stringify(r));
+    check("martin: kills all 3 early gnats (+$2 bounty each)", g2.cash === 6, "lives " + lives0 + "->" + g2.lives + " cash " + g2.cash);
+    check("martin: ignores ground pests (beetles untouched)", r.miteHit === 0, JSON.stringify(r));
+    // Ground Swoop (path B tier 3) lets it hit ground pests
+    await api(page, "window.__CJCD.cash(100000)");
+    await api(page, "window.__CJCD.selectNear(260, 300)");
+    const upg = [];
+    for (let i = 0; i < 3; i++) upg.push(await api(page, "window.__CJCD.upgrade(1)"));
+    await api(page, "window.__CJCD.spawn('beetle', 2, 140)");
+    const r2 = await page.evaluate(async () => {
+      const C = window.__CJCD; const hit = {}; const t0 = performance.now();
+      while (performance.now() - t0 < 15000) { const d = C.dbg(); for (const e of d.enemies) if (e.hp < e.max) hit[e.id] = 1; if (!d.enemies.length) break; await new Promise((res) => setTimeout(res, 16)); }
+      return Object.keys(hit).length;
+    });
+    check("martin: Ground Swoop upgrade lets it hit ground pests", upg.every(Boolean) && r2 >= 1, "hit " + r2 + " upg " + JSON.stringify(upg) + " " + JSON.stringify((await api(page, "window.__CJCD.dbg()")).towers));
+    check("martin: no page errors", errs.length === 0, errs.join(" | "));
     await page.browserContext().close();
   }
 
