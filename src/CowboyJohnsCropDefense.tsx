@@ -40,6 +40,8 @@ interface TStats {
 interface Tower {
   id: number; kind: TowerId; x: number; y: number; a: number; b: number; tgt: TargetMode;
   cd: number; charges: number; spent: number; lastAng: number; anim?: number;
+  /** Entourage Effect hit counter toward the next Haze Burst (not saved). */
+  combo?: number;
 }
 interface Enemy {
   id: number; kind: EnemyId; dist: number; hp: number; max: number; r: number; slow: number; slowT: number;
@@ -48,10 +50,14 @@ interface Enemy {
   x: number; y: number; ang: number; spd: number;
   /** Ruderalis: burr (Burdock) and nettle-sting damage-taken bonuses, with their timers. */
   vuln?: number; vulnT?: number; stingT?: number;
+  /** Entourage Effect: how long this pest stays "calmed" (Lavender / Garlic / Haze Burst). */
+  calmT?: number;
 }
 interface Shot {
   id: number; x: number; y: number; vx: number; vy: number; dmg: number; pierce: number; splash: number;
   life: number; kind: "bullet" | "beam" | "slash" | "bomb" | "spray" | "dust"; target?: number; bounce: number; camoOk: boolean; airOk: boolean; color: string; r: number;
+  /** Tower that fired it (for the Entourage Effect). */
+  from?: number;
 }
 interface Plane { id: number; x: number; y: number; vx: number; vy: number; drops: number; gap: number; t: number; dmg: number; splash: number; pierce: number; camoOk: boolean; pathDust: boolean; ang: number }
 interface FloatT { id: number; x: number; y: number; text: string; c: string; t: number; max: number }
@@ -686,12 +692,12 @@ function takeMutation(s: Sim, i: number): boolean {
   persist(s);
   return true;
 }
-function mutInfo(st: Strain): { title: string; line1: string; line2: string } {
+function mutInfo(st: Strain, base: Strain | null = null): { title: string; line1: string; line2: string } {
   const cr = CROPS[STRAINS[st].crop], tw = TDEF[STRAINS[st].tower];
-  return { title: STRAINS[st].name + " sprout", line1: cr.name + " grows beside John's plant (reach " + cr.r + "): " + cr.desc, line2: "Unlocks the " + tw.name + " ($" + tw.cost + ") in the shop. Permanent, one time only." };
+  return { title: STRAINS[st].name + " sprout", line1: cr.name + " grows beside John's plant (reach " + cr.r + "): " + cr.desc, line2: "Unlocks the " + tw.name + " ($" + tw.cost + ") in the shop. Permanent, one time only." + ((st === "indica" && base === "sativa") || (st === "sativa" && base === "indica") ? " Sativa + Indica together switch on the 🌀 Entourage Effect." : "") };
 }
 function blessKeyOf(s: Sim): string {
-  return JSON.stringify([s.blessOffer, s.bc, s.blessings.length, s.dustT > 0, s.mut, s.mutOffer]);
+  return JSON.stringify([s.blessOffer, s.bc, s.blessings.length, s.dustT > 0, s.mut, s.mutOffer, entourageOn(s)]);
 }
 function sanBless(d: SaveData): { blessings: BlessPick[]; bc: BlessCharges; offer: BlessPick[] | null } {
   const okPick = (b: unknown): b is BlessPick => !!b && typeof b === "object" && BLESS_IDS.indexOf((b as BlessPick).id) >= 0 && ((b as BlessPick).id !== "buff" || TIDS.indexOf((b as BlessPick).kind as TowerId) >= 0);
@@ -4116,7 +4122,55 @@ function inCone(tx: number, ty: number, ang: number, cone: number, ex: number, e
   return Math.abs(d) <= (cone * Math.PI / 180) / 2;
 }
 
+/* ---------- Entourage Effect: owning Indica + Sativa together ---------- */
+/** Calmed pests (Lavender scent, Garlic smoke, a Haze Burst) take +20% from energized towers (Sunflower glow or Hummingbird Feeder);
+ *  every 5th such hit from one tower sets off a Haze Burst. Only while you own an Indica AND a Sativa source. */
+const ENT_DMG = 0.2, ENT_EVERY = 5, HAZE_R = 46, HAZE_DMG = 10, HAZE_SLOW = 0.35, HAZE_T = 1.2;
+const ENT_INFO = {
+  title: "Entourage Effect · Indica + Sativa",
+  line1: "Pests calmed by Lavender scent or Garlic smoke take +20% damage from energized towers (inside a Sunflower glow, or Hummingbird Feeders).",
+  line2: "Every 5th energized hit on a calmed pest sets off a Haze Burst: 10 dmg and a 35% slow to every pest within 46, flyers too.",
+};
+let SYN_HITS = 0, SYN_PROCS = 0, HAZE_PENDING = false;
+function ownsStrain(s: Sim, st: Strain): boolean {
+  if (s.mut === st) return true;
+  const d = STRAINS[st];
+  for (const c of s.crops) if (c.kind === d.crop) return true;
+  for (const t of s.towers) if (t.kind === d.tower) return true;
+  return false;
+}
+function entourageOn(s: Sim): boolean { return ownsStrain(s, "indica") && ownsStrain(s, "sativa"); }
+function energized(s: Sim, tw: Tower): boolean { return tw.kind === "hummingbird" || ((s.crops.length > 0 || !!s.mut) && sunMul(s, tw) > 1); }
+/** Damage multiplier for this tower hitting this pest; counts the combo and queues a Haze Burst on every 5th. */
+function entourageMul(s: Sim, tw: Tower, e: Enemy): number {
+  return e.calmT && e.calmT > 0 && energized(s, tw) && entourageOn(s) ? 1 + ENT_DMG : 1;
+}
+function entourageHit(s: Sim, tw: Tower, e: Enemy): number {
+  if (entourageMul(s, tw, e) <= 1) return 1;
+  SYN_HITS++;
+  tw.combo = (tw.combo || 0) + 1;
+  addFx(s, e.x, e.y - 4, "spark", "#e8c0ff", 7, 0.2);
+  if (tw.combo >= ENT_EVERY) { tw.combo = 0; HAZE_PENDING = true; }
+  return 1 + ENT_DMG;
+}
+function hazeBurst(s: Sim, tw: Tower | null, x: number, y: number): void {
+  HAZE_PENDING = false;
+  SYN_PROCS++;
+  const near = s.enemies.filter((o) => o.hp > 0 && dist(x, y, o.x, o.y) <= HAZE_R + o.r);
+  for (const o of near) {
+    applyDmg(s, o, HAZE_DMG, 0);
+    o.slow = Math.max(o.slow, HAZE_SLOW); o.slowT = Math.max(o.slowT, HAZE_T);
+    o.calmT = Math.max(o.calmT || 0, HAZE_T);
+    if (o.hp <= 0) killEnemy(s, o, tw);
+  }
+  addFx(s, x, y, "ring", "#f0d060", HAZE_R, 0.45);
+  addFx(s, x, y, "ring", "#c8a0ff", HAZE_R * 0.7, 0.55);
+  addFx(s, x, y, "puff", "#d8c0f0", HAZE_R * 0.6, 0.5);
+  addFloat(s, x, y - 26, "Haze Burst!", "#e8c0ff");
+}
+
 function hurtWithStats(s: Sim, tw: Tower, st: TStats, e: Enemy, dmgMul = 1): void {
+  dmgMul *= entourageHit(s, tw, e);
   let bonus = st.bonus[e.kind] ?? 1;
   if (e.camo) bonus *= st.camoDmg;
   if (st.instaSmall && !e.boss && (e.kind === "mite" || e.kind === "aphid" || e.kind === "inchworm") && e.hp <= 22) {
@@ -4132,7 +4186,9 @@ function hurtWithStats(s: Sim, tw: Tower, st: TStats, e: Enemy, dmgMul = 1): voi
   if (st.stun > 0 && Math.random() < (tw.kind === "neem" ? 0.35 : 1)) e.stun = Math.max(e.stun, st.stun);
   if (st.dot > 0) addDot(e, st.dot, st.dotT, st.stacks);
   if (st.burr > 0) applyBurr(e, st);
+  if (tw.kind === "garlic") e.calmT = Math.max(e.calmT || 0, st.slowT);
   if (e.hp <= 0) killEnemy(s, e, tw);
+  if (HAZE_PENDING) hazeBurst(s, tw, e.x, e.y);
 }
 
 function fireTower(s: Sim, tw: Tower, st: TStats): void {
@@ -4205,7 +4261,7 @@ function fireTower(s: Sim, tw: Tower, st: TStats): void {
       const sp = st.pSpeed;
       s.shots.push({
         id: nid(s), x: tw.x + Math.cos(ang) * 12, y: tw.y + Math.sin(ang) * 8, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp,
-        dmg, pierce: st.pierce, splash: 0, life: 1.2, kind: "bullet", target: e.id, bounce: st.bounce, camoOk: st.camo, airOk: st.air,
+        dmg, pierce: st.pierce, splash: 0, life: 1.2, kind: "bullet", target: e.id, bounce: st.bounce, camoOk: st.camo, airOk: st.air, from: tw.id,
         color: "#e8d080", r: 3,
       });
       addFx(s, tw.x + Math.cos(ang) * 18, tw.y + Math.sin(ang) * 18, "flash", "#fff3a0", 12, 0.14, ang);
@@ -4261,8 +4317,10 @@ function updateShots(s: Sim, dt: number): void {
       if (dist(sh.x, sh.y, e.x, e.y) <= e.r + sh.r + 4) { hit = e; break; }
     }
     if (hit) {
-      applyDmg(s, hit, sh.dmg, sh.pierce);
+      const ftw = sh.from !== undefined ? s.towers.find((t) => t.id === sh.from) : undefined;
+      applyDmg(s, hit, sh.dmg * (ftw ? entourageHit(s, ftw, hit) : 1), sh.pierce);
       if (hit.hp <= 0) killEnemy(s, hit, null);
+      if (HAZE_PENDING) hazeBurst(s, ftw ?? null, hit.x, hit.y);
       if (sh.splash > 0) {
         for (const o of s.enemies) {
           if (o.id === hit.id || o.hp <= 0) continue;
@@ -4388,10 +4446,11 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   e.stun -= dt;
   if (e.vulnT) e.vulnT = Math.max(0, e.vulnT - dt);
   if (e.stingT) e.stingT = Math.max(0, e.stingT - dt);
+  if (e.calmT) e.calmT = Math.max(0, e.calmT - dt);
   if (s.crops.length || s.mut) nettleSting(s, e);
   let spd = e.spd * (1 - clamp(e.slow, 0, 0.85));
   if (!e.boss) spd *= earlySpeed(s.wave);
-  if (s.crops.length || s.mut) spd *= lavMul(s, e);
+  if (s.crops.length || s.mut) { const lm = lavMul(s, e); spd *= lm; if (lm < 1) e.calmT = Math.max(e.calmT || 0, 0.3); }
   if (s.dustT > 0) spd *= e.boss ? DUST_BOSS_MUL : DUST_MUL;
   if (e.stun > 0) spd = 0;
   e.dist += spd * dt;
@@ -5070,16 +5129,22 @@ function upgradeDeltaLine(kind: TowerId, a: number, b: number, path: 0 | 1): str
   return out.join(" · ");
 }
 /** Title + two short lines for the bottom-bar description popover. */
+/** Item-card note on the Indica + Sativa synergy. */
+function entLine(st?: Strain): string {
+  if (st === "sativa") return " 🌀 Entourage (own Indica too, e.g. the wave-10 mutation): its hits on calmed pests deal +20% and build Haze Bursts.";
+  if (st === "indica") return " 🌀 Entourage (own Sativa too, e.g. the wave-10 mutation): pests it calms take +20% from energized towers.";
+  return "";
+}
 function itemInfo(key: string): { title: string; line1: string; line2: string } | null {
   const [kind, id] = key.split(":");
   if (kind === "tower" && TIDS.indexOf(id as TowerId) >= 0) {
     const d = TDEF[id as TowerId];
-    return { title: d.name + (d.strain ? " · " + STRAINS[d.strain].name + " only" : ""), line1: d.role + " " + GOOD_VS[d.id], line2: towerStatLine(d.id) };
+    return { title: d.name + (d.strain ? " · " + STRAINS[d.strain].name + " only" : ""), line1: d.role + " " + GOOD_VS[d.id] + entLine(d.strain), line2: towerStatLine(d.id) };
   }
   if (kind === "crop" && CIDS.indexOf(id as CropId) >= 0) {
     const c = CROPS[id as CropId];
     const line2 = c.r > 0 ? "Planted before wave 1 · reach " + c.r + (c.id === "indicaCrop" ? " · ground pests only" : c.id === "ruderalCrop" ? " · every pest in the ring, flyers too" : " · affects towers inside the ring") : "Planted before wave 1 · works from anywhere on the farm";
-    return { title: c.name + (c.strain ? " · " + STRAINS[c.strain].name + " only" : ""), line1: c.desc, line2 };
+    return { title: c.name + (c.strain ? " · " + STRAINS[c.strain].name + " only" : ""), line1: c.desc + entLine(c.strain), line2 };
   }
   return null;
 }
@@ -5108,7 +5173,7 @@ type Hud = {
   codeMsg: string; showingHelp: boolean; freeUsed: boolean; cut: Cutscene | null; hd: boolean;
   strain: Strain | null; planting: boolean; crops: number; placingCrop: CropId | null;
   blessOffer: BlessPick[] | null; blessings: BlessPick[]; bc: BlessCharges; dusting: boolean; blessKey: string;
-  mut: Strain | null; mutOffer: Strain[] | null;
+  mut: Strain | null; mutOffer: Strain[] | null; ent: boolean;
 };
 
 const INIT_HUD: Hud = {
@@ -5117,7 +5182,7 @@ const INIT_HUD: Hud = {
   exitAsk: false, exitScreen: false, saveOpen: false, confirmNew: false, confirmRestart: false, hasSave: false, codeMsg: "", showingHelp: false, freeUsed: false, cut: null, hd: SETTINGS.hd,
   strain: null, planting: false, crops: 0, placingCrop: null,
   blessOffer: null, blessings: [], bc: { tier: 0, dust: 0, lasso: 0, shield: 0 }, dusting: false, blessKey: "",
-  mut: null, mutOffer: null,
+  mut: null, mutOffer: null, ent: false,
 };
 
 function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
@@ -5130,7 +5195,7 @@ function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
     showingHelp: extra.showingHelp === true, freeUsed: s.freeUsed, cut: s.cut,
     strain: s.strain, planting: s.planting, crops: s.crops.length, placingCrop: s.placingCrop,
     blessOffer: s.blessOffer ? s.blessOffer.map((b) => ({ ...b })) : null, blessings: s.blessings.map((b) => ({ ...b })), bc: { ...s.bc }, dusting: s.dustT > 0, blessKey: blessKeyOf(s),
-    mut: s.mut, mutOffer: s.mutOffer ? s.mutOffer.slice() : null,
+    mut: s.mut, mutOffer: s.mutOffer ? s.mutOffer.slice() : null, ent: entourageOn(s),
   };
 }
 
@@ -5578,6 +5643,8 @@ export default function CowboyJohnsCropDefense() {
       finishPlanting: () => boolean;
       digAt: (x: number, y: number) => boolean;
       probeDmg: (id: number, raw: number) => number;
+      synState: () => { on: boolean; hits: number; procs: number };
+      synMul: (x: number, y: number, id: number) => number;
       mutState: () => { mut: Strain | null; offer: Strain[] | null; draws: number; pos: Pt };
       takeMut: (i: number) => boolean;
       dbg: () => Record<string, unknown>;
@@ -5619,11 +5686,13 @@ export default function CowboyJohnsCropDefense() {
       pickStrain: (st: string) => { const s = sim.current; if (!s || STRAIN_IDS.indexOf(st as Strain) < 0) return false; pickStrain(s, st as Strain); bump(); return s.strain === st; },
       plantCrop: (kind: string, x: number, y: number) => { const s = sim.current; if (!s || CIDS.indexOf(kind as CropId) < 0) return "bad"; const ok = plantCrop(s, kind as CropId, x, y); bump(); return ok ? "ok" : "fail"; },
       finishPlanting: () => { const s = sim.current; if (!s) return false; const ok = finishPlanting(s); bump(); return ok; },
-      dbg: () => { const s = sim.current; if (!s) return {}; return { time: s.time, plen: PLEN, enemies: s.enemies.map((e) => ({ id: e.id, kind: e.kind, dist: e.dist, hp: e.hp, max: e.max, slow: e.slow, stun: e.stun, x: e.x, y: e.y, flying: e.flying, lav: lavMul(s, e), sting: e.stingT || 0, burr: e.vulnT ? e.vuln || 0 : 0 })), towers: s.towers.map((t) => ({ id: t.id, kind: t.kind, x: t.x, y: t.y, cd: t.cd, a: t.a, b: t.b })), crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })) }; },
+      dbg: () => { const s = sim.current; if (!s) return {}; return { time: s.time, plen: PLEN, enemies: s.enemies.map((e) => ({ id: e.id, kind: e.kind, dist: e.dist, hp: e.hp, max: e.max, slow: e.slow, stun: e.stun, x: e.x, y: e.y, flying: e.flying, lav: lavMul(s, e), calm: e.calmT || 0, sting: e.stingT || 0, burr: e.vulnT ? e.vuln || 0 : 0 })), towers: s.towers.map((t) => ({ id: t.id, kind: t.kind, x: t.x, y: t.y, cd: t.cd, a: t.a, b: t.b })), crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })) }; },
       probeDmg: (id: number, raw: number) => { const s = sim.current; const e = s?.enemies.find((o) => o.id === id); if (!s || !e) return -1; const hp = e.hp; applyDmg(s, e, raw, 99); const d = hp - e.hp; e.hp = hp; return d; },
       digAt: (x: number, y: number) => { const s = sim.current; if (!s) return false; const ok = !!digCrop(s, x, y); bump(); return ok; },
       encodeLegacy: (d: SaveData) => exportCodeFrom(d),
       setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; s.blessOffer = null; s.mutOffer = null; applyStoryAfterWave(s); bump(); },
+      synState: () => { const s = sim.current; return { on: !!s && entourageOn(s), hits: SYN_HITS, procs: SYN_PROCS }; },
+      synMul: (x: number, y: number, id: number) => { const s = sim.current; const tw = s?.towers.find((t) => t.x === x && t.y === y); const e = s?.enemies.find((o) => o.id === id); return s && tw && e ? entourageMul(s, tw, e) : -1; },
       mutState: () => { const s = sim.current; return s ? { mut: s.mut, offer: s.mutOffer, draws: MUT_DRAWS, pos: MUT_POS } : { mut: null, offer: null, draws: MUT_DRAWS, pos: MUT_POS }; },
       takeMut: (i: number) => { const s = sim.current; if (!s) return false; const ok = takeMutation(s, i); bump(); return ok; },
       bless: (i: number) => { const s = sim.current; if (!s) return false; const ok = takeBlessing(s, i); bump(); return ok; },
@@ -5795,7 +5864,8 @@ export default function CowboyJohnsCropDefense() {
     }
     const roots = hud.blessings.filter((b) => b.id === "roots").length;
     if (roots) add("roots", "🌱 +" + roots * BLESS_GIVE.roots);
-    if (hud.mut) { const m = mutInfo(hud.mut); chips.push({ key: "mut", label: "🧬 " + STRAINS[hud.mut].name, title: "Mutation: " + m.title, line1: m.line1, line2: m.line2 }); }
+    if (hud.mut) { const m = mutInfo(hud.mut, hud.strain); chips.push({ key: "mut", label: "🧬 " + STRAINS[hud.mut].name, title: "Mutation: " + m.title, line1: m.line1, line2: m.line2 }); }
+    if (hud.ent) chips.push({ key: "ent", label: "🌀 Entourage", title: ENT_INFO.title, line1: ENT_INFO.line1, line2: ENT_INFO.line2 });
   }
   const chipFor = info && info.startsWith("bless:") ? chips.find((c) => "bless:" + c.key === info) : undefined;
   const infoKey = info && ((info === "tower:" + hud.placing) || (hud.pendingPlace && info === "tower:" + hud.pendingPlace.kind) || (info === "crop:" + hud.placingCrop) || !!chipFor) ? info : null;
@@ -5855,7 +5925,7 @@ export default function CowboyJohnsCropDefense() {
         <div style={{ textAlign: "center", fontFamily: "Georgia, serif", fontWeight: 800, fontSize: 18, color: "#b8e890" }}>🧬 Plant Mutation 🧬</div>
         <div style={{ textAlign: "center", fontSize: 12, margin: "2px 0 8px", color: "#c8d8a8" }}>Wave {MUT_WAVE} beaten! John's hemp threw a sprout. Pick the strain it grows into — a second plant joins the first.</div>
         <div style={{ display: "flex", flexDirection: land ? "row" : "column", gap: 8 }}>
-          {hud.mutOffer.map((st, i) => { const m = mutInfo(st); return (
+          {hud.mutOffer.map((st, i) => { const m = mutInfo(st, hud.strain); return (
             <button key={st} type="button" data-testid={"mut-" + st} onClick={() => { const s = sim.current; if (s) { takeMutation(s, i); bump(); } }}
               style={{ flex: 1, textAlign: "left", background: STRAIN_COL[st].bg, border: "2px solid " + STRAIN_COL[st].edge, borderRadius: 12, padding: "8px 10px", color: "#f3e6c8", cursor: "pointer" }}>
               <div style={{ fontWeight: 800, fontSize: 14 }}>{STRAINS[st].name} sprout</div>
@@ -6093,7 +6163,7 @@ export default function CowboyJohnsCropDefense() {
       <p>Pick a tower in the shop, then drag it onto the field. A ghost and range circle follow your pointer or finger — green is a valid spot, red is not. Release to set it down, then Confirm ✓ to plant or Cancel ✗ to put it back. You can drag a pending tower again to nudge it before you confirm. Sticky Traps must sit <b>on</b> the path; everything else sits off it. Tap a placed tower to upgrade or sell. Tapping a shop item or seed also shows a short card with what it does, what it is good against and its key numbers; tap anywhere else to close it.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Harvest Blessings</h3>
       <p>Every 5th wave you clear (5, 10, 15…) the field offers three random gifts — pick one: <b>Green Thumb</b> (your next upgrade is free), <b>Dust Storm</b> (2 charges: all pests at 60% speed for 8 s), <b>Scarecrow's Ward</b> (the plant ignores the next 6 regular pests that reach it), <b>Sun-Kissed</b> (+15% damage for one tower type), <b>John's Lasso</b> (3 charges: stun the toughest pest) or <b>Deep Roots</b> (+10 max health, heal 15). Active blessings show as small chips in the top-left of the field; tap one for its card, and use abilities from there. They are kept in your save.</p>
-      <p>Beat wave 10 and John's plant mutates once: pick one of the other two strains and a second plant of that strain sprouts beside the pot. It spreads that strain's crop effect around the plant and unlocks that strain's tower. The card comes right after the wave-10 Harvest Blessing.</p>
+      <p>Beat wave 10 and John's plant mutates once: pick one of the other two strains and a second plant of that strain sprouts beside the pot. It spreads that strain's crop effect around the plant and unlocks that strain's tower. The card comes right after the wave-10 Harvest Blessing. If that leaves you owning Sativa and Indica together, the <b>Entourage Effect</b> (🌀 chip) switches on: pests calmed by Lavender or Garlic smoke take +20% from energized towers (in a Sunflower glow, or Hummingbird Feeders), and every 5th such hit sets off a Haze Burst.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Strain and planting</h3>
       <p>A new farm starts by picking a strain. <b>Sativa</b> unlocks the Hummingbird Feeder (fast, long-reaching, hits flyers) and the Sunflower crop (nearby towers strike 6% faster). <b>Indica</b> unlocks the Garlic Smudge Pot (calming smoke that slows and stings every pest nearby) and the Lavender crop (pests near it crawl 14% slower). <b>Ruderalis</b>, the wild third strain, unlocks the Burdock Burr Sling (burrs that make pests take extra damage from everything) and the Stinging Nettle crop (every pest in its ring, flyers too, takes 12% more damage). Before wave 1 you plant two crops on open ground — Clover Cover pays $10 per cleared wave — then press <b>Start Waves</b>.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Upgrades</h3>

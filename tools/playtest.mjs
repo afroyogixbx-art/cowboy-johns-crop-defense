@@ -596,6 +596,90 @@ try {
     await page.browserContext().close();
   }
 
+  console.log("v5: strain synergy (Entourage Effect)");
+  {
+    const runKing = (page, ms) => page.evaluate(async (ms) => {
+      const C = window.__CJCD; const t0 = performance.now(); let calmSeen = 0, mulOn = null, mulOff = null;
+      const tws = C.dbg().towers.filter((t) => t.kind === "hummingbird");
+      while (performance.now() - t0 < ms) {
+        const d = C.dbg();
+        for (const e of d.enemies) {
+          if (e.calm > 0) calmSeen++;
+          for (const tw of tws) {
+            const m = C.synMul(tw.x, tw.y, e.id);
+            if (e.calm > 0 && mulOn === null) mulOn = m;
+            if (e.calm === 0 && mulOff === null) mulOff = m;
+          }
+        }
+        if (!d.enemies.length) break;
+        await new Promise((r) => setTimeout(r, 16));
+      }
+      return { calmSeen, mulOn, mulOff, ...C.synState() };
+    }, ms);
+    // Sativa only: Sunflower + Hummingbird
+    {
+      const { page, errs } = await beginV5("sativa", [["sativaCrop", 300, 310]]);
+      await api(page, "window.__CJCD.cash(500000)");
+      await api(page, "window.__CJCD.place('hummingbird', 260, 300)");
+      await api(page, "window.__CJCD.speed(4)");
+      await api(page, "window.__CJCD.spawn('king', 1, 150)");
+      const r = await runKing(page, 6000);
+      check("synergy: off with Sativa only (no chip, no bonus hits)", r.on === false && r.hits === 0 && r.procs === 0 && !(await has(page, "chip-ent")), JSON.stringify(r));
+      check("synergy: sativa-only no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+    // Indica only: Lavender + Garlic
+    {
+      const { page, errs } = await beginV5("indica", [["indicaCrop", 300, 310]]);
+      await api(page, "window.__CJCD.cash(500000)");
+      await api(page, "window.__CJCD.place('garlic', 620, 300)");
+      await api(page, "window.__CJCD.speed(4)");
+      await api(page, "window.__CJCD.spawn('king', 1, 150)");
+      const r = await runKing(page, 6000);
+      check("synergy: off with Indica only (pests calmed, but no bonus)", r.on === false && r.calmSeen > 0 && r.hits === 0 && !(await has(page, "chip-ent")), JSON.stringify(r));
+      check("synergy: indica-only no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+    // Indica + Sativa (Lavender, then the wave-10 Sativa mutation unlocks the Hummingbird Feeder)
+    {
+      const { page, errs } = await beginV5("indica", [["indicaCrop", 300, 310]]);
+      await api(page, "window.__CJCD.cash(500000)");
+      await api(page, "window.__CJCD.setWave(10)");
+      await api(page, "window.__CJCD.startWave()");
+      await api(page, "window.__CJCD.endWave()");
+      await api(page, "window.__CJCD.bless(0)");
+      check("synergy: still off before the second strain arrives", (await api(page, "window.__CJCD.synState()")).on === false);
+      const mi = (await api(page, "window.__CJCD.mutState()")).offer.indexOf("sativa");
+      await api(page, "window.__CJCD.takeMut(" + mi + ")");
+      await sleep(250);
+      check("synergy: on once Indica and Sativa are both owned, with a HUD chip", (await api(page, "window.__CJCD.synState()")).on === true && (await has(page, "chip-ent")));
+      await tap(page, "chip-ent");
+      const ctxt = await page.$eval('[data-testid="info-panel"]', (el) => el.textContent || "").catch(() => "");
+      check("synergy: chip opens a card describing it", /Entourage Effect/.test(ctxt) && /\+20%/.test(ctxt) && /Haze Burst/.test(ctxt), ctxt.slice(0, 160));
+      await tap(page, "shop-hummingbird");
+      const htxt = await page.$eval('[data-testid="info-panel"]', (el) => el.textContent || "").catch(() => "");
+      check("synergy: strain tower item info mentions the Entourage Effect", /Entourage/.test(htxt), htxt.slice(0, 200));
+      await api(page, "window.__CJCD.cancelPending()");
+      const p = await api(page, "window.__CJCD.place('hummingbird', 260, 300)");
+      await api(page, "window.__CJCD.speed(4)");
+      await api(page, "window.__CJCD.spawn('king', 1, 150)");
+      const r = await runKing(page, 12000);
+      check("synergy: energized tower deals x1.2 to a calmed pest, x1.0 otherwise", p === "ok" && Math.abs(r.mulOn - 1.2) < 1e-9 && r.mulOff === 1, JSON.stringify(r));
+      check("synergy: bonus hits land and Haze Bursts go off", r.hits > 5 && r.procs > 0, JSON.stringify(r));
+      if (SHOTS_V5) {
+        await api(page, "window.__CJCD.speed(1)");
+        await api(page, "window.__CJCD.spawn('king', 1, 150)");
+        await api(page, "window.__CJCD.spawn('beetle', 4, 230)");
+        await sleep(2600);
+        await tap(page, "chip-ent");
+        await sleep(200);
+        await page.screenshot({ path: SHOTS_V5 + "-synergy.png" });
+      }
+      check("synergy: no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+  }
+
   console.log("bottom-bar descriptions");
   {
     for (const [w, h, tag] of [[390, 844, "portrait"], [844, 390, "landscape"]]) {
