@@ -687,7 +687,7 @@ function takeMutation(s: Sim, i: number): boolean {
   s.mut = st; s.mutOffer = null; s.mutBorn = s.time;
   addFloat(s, MUT_POS.x - 30, MUT_POS.y - 70, STRAINS[st].name + " sprout!", STRAIN_COL[st].line);
   addFx(s, MUT_POS.x, MUT_POS.y, "ring", STRAIN_COL[st].line, 40, 0.7);
-  say(s, "Well I'll be — the plant threw a " + STRAINS[st].name + " sprout. That's " + CROPS[STRAINS[st].crop].name + " round the plant now, and the " + TDEF[STRAINS[st].tower].name + " is in the shop.", false, 8, "john");
+  say(s, "Well I'll be — the plant threw " + (/^[AEIOU]/.test(STRAINS[st].name) ? "an " : "a ") + STRAINS[st].name + " sprout. That's " + CROPS[STRAINS[st].crop].name + " round the plant now, and the " + TDEF[STRAINS[st].tower].name + " is in the shop.", false, 8, "john");
   s.dirty = true;
   persist(s);
   return true;
