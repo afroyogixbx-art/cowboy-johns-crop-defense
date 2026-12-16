@@ -531,6 +531,71 @@ try {
     await page.browserContext().close();
   }
 
+  console.log("v5: wave-10 plant mutation");
+  {
+    const { page, errs } = await beginV5("sativa", [["sativaCrop", 300, 310]]);
+    await api(page, "window.__CJCD.setWave(10)");
+    await api(page, "window.__CJCD.cash(5000)");
+    await api(page, "window.__CJCD.startWave()");
+    await sleep(200);
+    let m = await api(page, "window.__CJCD.mutState()");
+    check("mutation: nothing offered before wave 10 is beaten", m.offer === null && m.mut === null, JSON.stringify(m));
+    await api(page, "window.__CJCD.endWave()");
+    await sleep(250);
+    m = await api(page, "window.__CJCD.mutState()");
+    const b = await api(page, "window.__CJCD.blessState()");
+    check("mutation: offered after beating wave 10 (the two other strains)", JSON.stringify(m.offer) === JSON.stringify(["indica", "ruderalis"]), JSON.stringify(m));
+    check("mutation: wave-10 Harvest Blessing shows first, mutation card waits", !!b.offer && (await has(page, "bless-card")) && !(await has(page, "mut-card")));
+    await api(page, "window.__CJCD.bless(0)");
+    await sleep(250);
+    check("mutation: card appears right after the blessing is picked", (await has(page, "mut-card")) && !(await has(page, "bless-card")));
+    check("mutation: next wave can't start until a mutation is picked", (await api(page, "window.__CJCD.startWave()")) === false);
+    if (SHOTS_V5) await page.screenshot({ path: SHOTS_V5 + "-mutation-card.png" });
+    await tap(page, "mut-indica");
+    await sleep(300);
+    m = await api(page, "window.__CJCD.mutState()");
+    check("mutation: picking Indica adds the strain", m.mut === "indica" && m.offer === null && !(await has(page, "mut-card")), JSON.stringify(m));
+    check("mutation: unlocks the Indica tower alongside the Sativa one", (await has(page, "shop-garlic")) && (await has(page, "shop-hummingbird")) && (await api(page, "window.__CJCD.place('garlic', 620, 300)")) === "ok");
+    check("mutation: HUD chip shows the mutation", await has(page, "chip-mut"));
+    const d0 = (await api(page, "window.__CJCD.mutState()")).draws;
+    await sleep(600);
+    const d1 = (await api(page, "window.__CJCD.mutState()")).draws;
+    check("mutation: second plant is drawn beside the original", d1 > d0 + 5 && Math.hypot(m.pos.x - 958, m.pos.y - 408) < 60, d0 + " -> " + d1 + " at " + JSON.stringify(m.pos));
+    // pixels around the sprout differ from a farm with no mutation
+    const plen = (await api(page, "window.__CJCD.dbg()")).plen;
+    await api(page, "window.__CJCD.spawn('beetle', 1, " + (plen - 70) + ")");
+    const en = (await api(page, "window.__CJCD.dbg()")).enemies.find((e) => e.kind === "beetle");
+    check("mutation: Indica sprout slows ground pests near the plant (Lavender x0.86)", en && Math.abs(en.lav - 0.86) < 0.001, JSON.stringify(en));
+    const code = await api(page, "window.__CJCD.save()");
+    await api(page, "window.__CJCD.load(" + JSON.stringify(code) + ")");
+    await sleep(400);
+    m = await api(page, "window.__CJCD.mutState()");
+    const dd = (await api(page, "window.__CJCD.mutState()")).draws;
+    await sleep(400);
+    check("mutation: kept in the save and still drawn after loading", m.mut === "indica" && (await api(page, "window.__CJCD.mutState()")).draws > dd && (await has(page, "shop-garlic")), JSON.stringify(m));
+    await api(page, "window.__CJCD.startWave()");
+    await sleep(150);
+    await api(page, "window.__CJCD.endWave()");
+    await sleep(150);
+    m = await api(page, "window.__CJCD.mutState()");
+    check("mutation: one time only (no offer after wave 11)", m.offer === null && m.mut === "indica", JSON.stringify(m));
+    // an open (unpicked) offer survives save/load; a save without mutation fields loads clean
+    await api(page, "window.__CJCD.setWave(10)");
+    const raw = JSON.parse(await page.evaluate(() => { const c = window.__CJCD.save(); const rest = c.slice(4); const s = rest.slice(0, rest.lastIndexOf(".")).replace(/-/g, "+").replace(/_/g, "/"); return decodeURIComponent(escape(atob(s + "===".slice((s.length + 3) % 4)))); }).catch(() => "null"));
+    if (raw) {
+      const off = { ...raw, mut: undefined, mutOffer: ["ruderalis", "indica"] };
+      await api(page, "window.__CJCD.load(" + JSON.stringify(await api(page, "window.__CJCD.encodeLegacy(" + JSON.stringify(off) + ")")) + ")");
+      m = await api(page, "window.__CJCD.mutState()");
+      check("mutation: an unpicked offer is kept in the save", JSON.stringify(m.offer) === JSON.stringify(["ruderalis", "indica"]) && m.mut === null && (await has(page, "mut-card")), JSON.stringify(m));
+      const old = { ...raw }; delete old.mut; delete old.mutOffer;
+      await api(page, "window.__CJCD.load(" + JSON.stringify(await api(page, "window.__CJCD.encodeLegacy(" + JSON.stringify(old) + ")")) + ")");
+      m = await api(page, "window.__CJCD.mutState()");
+      check("mutation: old save without mutation fields loads (none, no card)", m.mut === null && m.offer === null && !(await has(page, "mut-card")) && (await api(page, "window.__CJCD.get()")).screen === "play", JSON.stringify(m));
+    } else check("mutation: could decode save for old-save test", false);
+    check("mutation: no page errors", errs.length === 0, errs.join(" | "));
+    await page.browserContext().close();
+  }
+
   console.log("bottom-bar descriptions");
   {
     for (const [w, h, tag] of [[390, 844, "portrait"], [844, 390, "landscape"]]) {

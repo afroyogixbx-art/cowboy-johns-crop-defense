@@ -66,6 +66,8 @@ interface SaveData {
   strain?: Strain; crops?: { kind: CropId; x: number; y: number }[]; planting?: boolean;
   /** Harvest Blessings (added later; old saves simply have none). */
   blessings?: BlessPick[]; bc?: BlessCharges; blessOffer?: BlessPick[] | null;
+  /** Wave-10 plant mutation (added later; old saves have none). */
+  mut?: Strain; mutOffer?: Strain[] | null;
 }
 type BlessId = "tier" | "dust" | "shield" | "buff" | "lasso" | "roots";
 interface BlessPick { id: BlessId; kind?: TowerId }
@@ -83,6 +85,8 @@ interface Sim {
   selCrop: number | null;
   /** Harvest Blessings picked so far, their charges, the open pick-1-of-3 card, and the Dust Storm timer. */
   blessings: BlessPick[]; bc: BlessCharges; blessOffer: BlessPick[] | null; dustT: number;
+  /** Wave-10 plant mutation: the second strain growing beside the plant, the open pick card, and when it sprouted (not saved). */
+  mut: Strain | null; mutOffer: Strain[] | null; mutBorn: number;
 }
 
 const WW = 1000, WH = 800, PATH_W = 44, START_CASH = 0, START_LIVES = 100, MAX_WAVE = 40, SAVE_KEY = "cjcd-save-v1", CODE_PFX = "CJ1.";
@@ -195,7 +199,7 @@ const STRAIN_COL: Record<Strain, { edge: string; bg: string; line: string }> = {
   ruderalis: { edge: "#c0683a", bg: "#36221a", line: "#d88050" },
 };
 function cropsFor(strain: Strain | null): CropId[] { return CIDS.filter((k) => !CROPS[k].strain || CROPS[k].strain === strain); }
-function towersFor(strain: Strain | null): TowerDef[] { return TOWERS.filter((d) => !d.strain || d.strain === strain); }
+function towersFor(strain: Strain | null, mut: Strain | null = null): TowerDef[] { return TOWERS.filter((d) => !d.strain || d.strain === strain || d.strain === mut); }
 
 const TDEF: Record<TowerId, TowerDef> = Object.fromEntries(TOWERS.map((d) => [d.id, d])) as Record<TowerId, TowerDef>;
 const TIDS = TOWERS.map((d) => d.id);
@@ -449,6 +453,7 @@ function finishPlanting(s: Sim): boolean {
 }
 function sunMul(s: Sim, tw: Tower): number {
   for (const c of s.crops) if (c.kind === "sativaCrop" && dist(c.x, c.y, tw.x, tw.y) <= CROPS.sativaCrop.r) return SUN_MUL;
+  if (mutCrop(s) === "sativaCrop" && dist(MUT_POS.x, MUT_POS.y, tw.x, tw.y) <= CROPS.sativaCrop.r) return SUN_MUL;
   return 1;
 }
 /** Stinging Nettle: any pest (flyers too) inside its ring is stung for a moment: +12% damage taken. */
@@ -459,10 +464,15 @@ function nettleSting(s: Sim, e: Enemy): void {
     e.stingT = 0.3;
     return;
   }
+  if (mutCrop(s) === "ruderalCrop" && dist(MUT_POS.x, MUT_POS.y, e.x, e.y) <= CROPS.ruderalCrop.r) {
+    if (!e.stingT) addFx(s, e.x, e.y - e.r, "spark", "#e89060", 6, 0.2);
+    e.stingT = 0.3;
+  }
 }
 function lavMul(s: Sim, e: Enemy): number {
   if (e.flying) return 1;
   for (const c of s.crops) if (c.kind === "indicaCrop" && dist(c.x, c.y, e.x, e.y) <= CROPS.indicaCrop.r) return LAV_MUL;
+  if (mutCrop(s) === "indicaCrop" && dist(MUT_POS.x, MUT_POS.y, e.x, e.y) <= CROPS.indicaCrop.r) return LAV_MUL;
   return 1;
 }
 
@@ -507,6 +517,7 @@ function simToSave(s: Sim): SaveData {
     seen: s.seen.slice(), revealed: s.revealed, freeUsed: s.freeUsed, speed: s.speed,
     strain: s.strain ?? undefined, crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })), planting: s.planting,
     blessings: s.blessings.map((b) => ({ ...b })), bc: { ...s.bc }, blessOffer: s.blessOffer ? s.blessOffer.map((b) => ({ ...b })) : null,
+    mut: s.mut ?? undefined, mutOffer: s.mutOffer ? s.mutOffer.slice() : null,
   };
 }
 function exportCodeFrom(data: SaveData): string {
@@ -621,7 +632,7 @@ function rollBlessings(s: Sim, rnd: () => number = Math.random): BlessPick[] {
   const pool = BLESS_IDS.slice();
   for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
   const owned = Array.from(new Set(s.towers.map((t) => t.kind)));
-  const kinds = owned.length ? owned : towersFor(s.strain).map((d) => d.id);
+  const kinds = owned.length ? owned : towersFor(s.strain, s.mut).map((d) => d.id);
   return pool.slice(0, 3).map((id) => id === "buff" ? { id, kind: kinds[Math.floor(rnd() * kinds.length)] } : { id });
 }
 function takeBlessing(s: Sim, i: number): boolean {
@@ -659,8 +670,28 @@ function useLasso(s: Sim): boolean {
   s.dirty = true; persist(s);
   return true;
 }
+/* ---------- wave-10 plant mutation (one time): a second strain sprouts beside John's plant ---------- */
+const MUT_WAVE = 10;
+/** Where the mutated sprout grows: just behind and left of the potted plant, clear of the path. */
+const MUT_POS: Pt = { x: PLANT.x - 54, y: PLANT.y - 18 };
+function mutCrop(s: Sim): CropId | null { return s.mut ? STRAINS[s.mut].crop : null; }
+function takeMutation(s: Sim, i: number): boolean {
+  const st = s.mutOffer ? s.mutOffer[i] : undefined;
+  if (!st || s.mut) return false;
+  s.mut = st; s.mutOffer = null; s.mutBorn = s.time;
+  addFloat(s, MUT_POS.x - 30, MUT_POS.y - 70, STRAINS[st].name + " sprout!", STRAIN_COL[st].line);
+  addFx(s, MUT_POS.x, MUT_POS.y, "ring", STRAIN_COL[st].line, 40, 0.7);
+  say(s, "Well I'll be — the plant threw a " + STRAINS[st].name + " sprout. That's " + CROPS[STRAINS[st].crop].name + " round the plant now, and the " + TDEF[STRAINS[st].tower].name + " is in the shop.", false, 8, "john");
+  s.dirty = true;
+  persist(s);
+  return true;
+}
+function mutInfo(st: Strain): { title: string; line1: string; line2: string } {
+  const cr = CROPS[STRAINS[st].crop], tw = TDEF[STRAINS[st].tower];
+  return { title: STRAINS[st].name + " sprout", line1: cr.name + " grows beside John's plant (reach " + cr.r + "): " + cr.desc, line2: "Unlocks the " + tw.name + " ($" + tw.cost + ") in the shop. Permanent, one time only." };
+}
 function blessKeyOf(s: Sim): string {
-  return JSON.stringify([s.blessOffer, s.bc, s.blessings.length, s.dustT > 0]);
+  return JSON.stringify([s.blessOffer, s.bc, s.blessings.length, s.dustT > 0, s.mut, s.mutOffer]);
 }
 function sanBless(d: SaveData): { blessings: BlessPick[]; bc: BlessCharges; offer: BlessPick[] | null } {
   const okPick = (b: unknown): b is BlessPick => !!b && typeof b === "object" && BLESS_IDS.indexOf((b as BlessPick).id) >= 0 && ((b as BlessPick).id !== "buff" || TIDS.indexOf((b as BlessPick).kind as TowerId) >= 0);
@@ -4357,10 +4388,10 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   e.stun -= dt;
   if (e.vulnT) e.vulnT = Math.max(0, e.vulnT - dt);
   if (e.stingT) e.stingT = Math.max(0, e.stingT - dt);
-  if (s.crops.length) nettleSting(s, e);
+  if (s.crops.length || s.mut) nettleSting(s, e);
   let spd = e.spd * (1 - clamp(e.slow, 0, 0.85));
   if (!e.boss) spd *= earlySpeed(s.wave);
-  if (s.crops.length) spd *= lavMul(s, e);
+  if (s.crops.length || s.mut) spd *= lavMul(s, e);
   if (s.dustT > 0) spd *= e.boss ? DUST_BOSS_MUL : DUST_MUL;
   if (e.stun > 0) spd = 0;
   e.dist += spd * dt;
@@ -4378,7 +4409,7 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
 }
 
 function startWave(s: Sim): boolean {
-  if (s.waving || s.screen !== "play" || s.over || s.cut || s.planting || !s.strain || s.blessOffer) return false;
+  if (s.waving || s.screen !== "play" || s.over || s.cut || s.planting || !s.strain || s.blessOffer || s.mutOffer) return false;
   const groups = waveGroups(s.wave);
   s.spawnQ = [];
   for (const g of groups) {
@@ -4421,6 +4452,8 @@ function endWave(s: Sim): void {
     say(s, "The crop stands, and that snake is done. You did good work, farmhand. South Field's still ours. Freeplay's open if you've still got fight in you.", true, 99, "john");
   }
   if (s.wave % BLESS_EVERY === 0 && s.screen === "play" && !s.over) s.blessOffer = rollBlessings(s);
+  // one-time plant mutation once wave 10 is beaten (shown after the Harvest Blessing card)
+  if (s.wave >= MUT_WAVE && s.strain && !s.mut && !s.mutOffer && s.screen === "play" && !s.over) s.mutOffer = STRAIN_IDS.filter((x) => x !== s.strain);
   s.wave += 1;
   applyStoryAfterWave(s);
   s.dirty = true;
@@ -4525,7 +4558,7 @@ function stepOnce(s: Sim, t: number): void {
     const st = statsFor(tw.kind, tw.a, tw.b);
     if (tw.anim) tw.anim = Math.max(0, (tw.anim || 0) - t);
     if (tw.kind === "sticky") { updateSticky(s, tw, st, t); continue; }
-    tw.cd -= s.crops.length ? t * sunMul(s, tw) : t;
+    tw.cd -= s.crops.length || s.mut ? t * sunMul(s, tw) : t;
     if (tw.cd <= 0) {
       fireTower(s, tw, st);
       if (tw.cd <= 0) tw.cd = st.rof;
@@ -4559,7 +4592,7 @@ function confirmPendingPlace(s: Sim): Tower | null {
 function placeTower(s: Sim, kind: TowerId, x: number, y: number): Tower | null {
   if (!canPlaceAt(s, kind, x, y)) return null;
   const def = TDEF[kind];
-  if (def.strain && def.strain !== s.strain) return null;
+  if (def.strain && def.strain !== s.strain && def.strain !== s.mut) return null;
   const free = isFreeStarter(s, kind);
   if (!free && s.cash < def.cost) return null;
   const st = statsFor(kind, 0, 0);
@@ -4611,6 +4644,7 @@ function freshSim(): Sim {
     revealed: false, joeHere: true, johnHere: true, freeUsed: false, cut: null,
     strain: null, crops: [], planting: true, placingCrop: null, selCrop: null,
     blessings: [], bc: { tier: 0, dust: 0, lasso: 0, shield: 0 }, blessOffer: null, dustT: 0,
+    mut: null, mutOffer: null, mutBorn: -99,
   };
   BLESS_SIM = s;
   say(s, JOHN_INTRO, true, 99, "john", "intro");
@@ -4647,6 +4681,9 @@ function applySave(d: SaveData): Sim {
   else s.freeUsed = d.towers.length > 0 || d.cash > 0 || d.wave > 1;
   // Saves from before strains/crops: no strain (the game asks for one), no planting phase.
   s.strain = d.strain && STRAIN_IDS.indexOf(d.strain) >= 0 ? d.strain : null;
+  s.mut = s.strain && d.mut && STRAIN_IDS.indexOf(d.mut) >= 0 && d.mut !== s.strain ? d.mut : null;
+  s.mutOffer = s.strain && !s.mut && Array.isArray(d.mutOffer) ? d.mutOffer.filter((x) => STRAIN_IDS.indexOf(x) >= 0 && x !== s.strain) : null;
+  if (s.mutOffer && !s.mutOffer.length) s.mutOffer = null;
   s.crops = [];
   if (Array.isArray(d.crops)) {
     for (const c of d.crops) {
@@ -4660,6 +4697,33 @@ function applySave(d: SaveData): Sim {
   setSpeedPref(s.speed);
   s.screen = "play";
   return s;
+}
+
+/** The wave-10 mutation: a smaller plant of the second strain growing in a soil mound beside the pot. */
+let MUT_DRAWS = 0;
+function drawMutantPlant(c: CanvasRenderingContext2D, s: Sim, wilt: number): void {
+  const st = s.mut;
+  if (!st) return;
+  MUT_DRAWS++;
+  const age = s.time - s.mutBorn;
+  const grow = s.mutBorn < -50 ? 1 : clamp(age / 3, 0, 1);
+  if (age >= 0 && age < 6) {
+    c.save(); c.globalAlpha = 0.8 * (1 - age / 6);
+    c.setLineDash([5, 5]); c.strokeStyle = STRAIN_COL[st].line; c.lineWidth = 2;
+    c.beginPath(); c.arc(MUT_POS.x, MUT_POS.y, CROPS[STRAINS[st].crop].r, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+    c.restore();
+  }
+  c.save();
+  c.translate(MUT_POS.x, MUT_POS.y);
+  castShadow(c, 4, 6, 15, 6, 0.3);
+  c.beginPath(); c.ellipse(0, 5, 14, 5.5, 0, 0, Math.PI * 2);
+  c.fillStyle = goldGrad(c, -3, 3, 14, "#8a6440", "#3a2414"); c.fill();
+  const sway = Math.sin(s.time * 1.3 + 1.1) * 0.05;
+  c.transform(1, 0, -sway, 1, 0, 0);
+  const k = 0.7 * Math.max(0.1, easeOutCubic(grow));
+  c.translate(0, 4); c.scale(k, k);
+  drawPlant(c, wilt, s.time + 1.7, st, false);
+  c.restore();
 }
 
 /* ---------- draw frame ---------- */
@@ -4769,6 +4833,7 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
   const pfr = plantFrame(s.strain, wilt, scale, dpr);
   const grow = 0.82 + 0.18 * clamp((s.wave - 1) / 20, 0, 1);
   const sway = (Math.sin(s.time * 1.1) * 0.05 + windAt(s.time, PLANT.x) * 0.035) * (1 - wilt * 0.45);
+  if (s.mut) drawMutantPlant(c, s, wilt);
   c.save();
   c.translate(PLANT.x, PLANT.y);
   if (s.bc.shield > 0) {
@@ -5043,6 +5108,7 @@ type Hud = {
   codeMsg: string; showingHelp: boolean; freeUsed: boolean; cut: Cutscene | null; hd: boolean;
   strain: Strain | null; planting: boolean; crops: number; placingCrop: CropId | null;
   blessOffer: BlessPick[] | null; blessings: BlessPick[]; bc: BlessCharges; dusting: boolean; blessKey: string;
+  mut: Strain | null; mutOffer: Strain[] | null;
 };
 
 const INIT_HUD: Hud = {
@@ -5051,6 +5117,7 @@ const INIT_HUD: Hud = {
   exitAsk: false, exitScreen: false, saveOpen: false, confirmNew: false, confirmRestart: false, hasSave: false, codeMsg: "", showingHelp: false, freeUsed: false, cut: null, hd: SETTINGS.hd,
   strain: null, planting: false, crops: 0, placingCrop: null,
   blessOffer: null, blessings: [], bc: { tier: 0, dust: 0, lasso: 0, shield: 0 }, dusting: false, blessKey: "",
+  mut: null, mutOffer: null,
 };
 
 function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
@@ -5063,6 +5130,7 @@ function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
     showingHelp: extra.showingHelp === true, freeUsed: s.freeUsed, cut: s.cut,
     strain: s.strain, planting: s.planting, crops: s.crops.length, placingCrop: s.placingCrop,
     blessOffer: s.blessOffer ? s.blessOffer.map((b) => ({ ...b })) : null, blessings: s.blessings.map((b) => ({ ...b })), bc: { ...s.bc }, dusting: s.dustT > 0, blessKey: blessKeyOf(s),
+    mut: s.mut, mutOffer: s.mutOffer ? s.mutOffer.slice() : null,
   };
 }
 
@@ -5464,7 +5532,7 @@ export default function CowboyJohnsCropDefense() {
       }
       const num = e.key;
       const idx = "1234567890-".indexOf(num);
-      const vis = towersFor(s.strain);
+      const vis = towersFor(s.strain, s.mut);
       if (idx >= 0 && idx < vis.length) {
         const id = vis[idx].id;
         s.placingCrop = null;
@@ -5510,6 +5578,8 @@ export default function CowboyJohnsCropDefense() {
       finishPlanting: () => boolean;
       digAt: (x: number, y: number) => boolean;
       probeDmg: (id: number, raw: number) => number;
+      mutState: () => { mut: Strain | null; offer: Strain[] | null; draws: number; pos: Pt };
+      takeMut: (i: number) => boolean;
       dbg: () => Record<string, unknown>;
       encodeLegacy: (d: SaveData) => string;
     };
@@ -5549,11 +5619,13 @@ export default function CowboyJohnsCropDefense() {
       pickStrain: (st: string) => { const s = sim.current; if (!s || STRAIN_IDS.indexOf(st as Strain) < 0) return false; pickStrain(s, st as Strain); bump(); return s.strain === st; },
       plantCrop: (kind: string, x: number, y: number) => { const s = sim.current; if (!s || CIDS.indexOf(kind as CropId) < 0) return "bad"; const ok = plantCrop(s, kind as CropId, x, y); bump(); return ok ? "ok" : "fail"; },
       finishPlanting: () => { const s = sim.current; if (!s) return false; const ok = finishPlanting(s); bump(); return ok; },
-      dbg: () => { const s = sim.current; if (!s) return {}; return { time: s.time, plen: PLEN, enemies: s.enemies.map((e) => ({ id: e.id, kind: e.kind, dist: e.dist, hp: e.hp, max: e.max, slow: e.slow, stun: e.stun, x: e.x, y: e.y, flying: e.flying, sting: e.stingT || 0, burr: e.vulnT ? e.vuln || 0 : 0 })), towers: s.towers.map((t) => ({ id: t.id, kind: t.kind, x: t.x, y: t.y, cd: t.cd, a: t.a, b: t.b })), crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })) }; },
+      dbg: () => { const s = sim.current; if (!s) return {}; return { time: s.time, plen: PLEN, enemies: s.enemies.map((e) => ({ id: e.id, kind: e.kind, dist: e.dist, hp: e.hp, max: e.max, slow: e.slow, stun: e.stun, x: e.x, y: e.y, flying: e.flying, lav: lavMul(s, e), sting: e.stingT || 0, burr: e.vulnT ? e.vuln || 0 : 0 })), towers: s.towers.map((t) => ({ id: t.id, kind: t.kind, x: t.x, y: t.y, cd: t.cd, a: t.a, b: t.b })), crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })) }; },
       probeDmg: (id: number, raw: number) => { const s = sim.current; const e = s?.enemies.find((o) => o.id === id); if (!s || !e) return -1; const hp = e.hp; applyDmg(s, e, raw, 99); const d = hp - e.hp; e.hp = hp; return d; },
       digAt: (x: number, y: number) => { const s = sim.current; if (!s) return false; const ok = !!digCrop(s, x, y); bump(); return ok; },
       encodeLegacy: (d: SaveData) => exportCodeFrom(d),
-      setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; s.blessOffer = null; applyStoryAfterWave(s); bump(); },
+      setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; s.blessOffer = null; s.mutOffer = null; applyStoryAfterWave(s); bump(); },
+      mutState: () => { const s = sim.current; return s ? { mut: s.mut, offer: s.mutOffer, draws: MUT_DRAWS, pos: MUT_POS } : { mut: null, offer: null, draws: MUT_DRAWS, pos: MUT_POS }; },
+      takeMut: (i: number) => { const s = sim.current; if (!s) return false; const ok = takeMutation(s, i); bump(); return ok; },
       bless: (i: number) => { const s = sim.current; if (!s) return false; const ok = takeBlessing(s, i); bump(); return ok; },
       blessState: () => { const s = sim.current; return s ? { offer: s.blessOffer, blessings: s.blessings, bc: s.bc, dustT: s.dustT, maxLives: s.maxLives, lives: s.lives } : { offer: null, blessings: [], bc: { tier: 0, dust: 0, lasso: 0, shield: 0 }, dustT: 0, maxLives: 0, lives: 0 }; },
       useBless: (k: "dust" | "lasso") => { const s = sim.current; if (!s) return false; const ok = k === "dust" ? useDust(s) : useLasso(s); bump(); return ok; },
@@ -5723,6 +5795,7 @@ export default function CowboyJohnsCropDefense() {
     }
     const roots = hud.blessings.filter((b) => b.id === "roots").length;
     if (roots) add("roots", "🌱 +" + roots * BLESS_GIVE.roots);
+    if (hud.mut) { const m = mutInfo(hud.mut); chips.push({ key: "mut", label: "🧬 " + STRAINS[hud.mut].name, title: "Mutation: " + m.title, line1: m.line1, line2: m.line2 }); }
   }
   const chipFor = info && info.startsWith("bless:") ? chips.find((c) => "bless:" + c.key === info) : undefined;
   const infoKey = info && ((info === "tower:" + hud.placing) || (hud.pendingPlace && info === "tower:" + hud.pendingPlace.kind) || (info === "crop:" + hud.placingCrop) || !!chipFor) ? info : null;
@@ -5776,9 +5849,29 @@ export default function CowboyJohnsCropDefense() {
     </div>
   ) : null;
 
+  const mutCard = hud.mutOffer && !hud.blessOffer && playHud && hud.screen === "play" && !hud.cut ? (
+    <div data-testid="mut-card" style={{ position: "absolute", inset: 0, zIndex: 9, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(10,8,4,0.55)", padding: 10 }}>
+      <div style={{ background: "linear-gradient(180deg,#24301c,#141a0e)", border: "2px solid #9ad070", borderRadius: 16, padding: 12, maxWidth: 620, width: "100%", maxHeight: "100%", overflowY: "auto", color: "#f3e6c8", boxShadow: "0 12px 40px rgba(0,0,0,0.6)" }}>
+        <div style={{ textAlign: "center", fontFamily: "Georgia, serif", fontWeight: 800, fontSize: 18, color: "#b8e890" }}>🧬 Plant Mutation 🧬</div>
+        <div style={{ textAlign: "center", fontSize: 12, margin: "2px 0 8px", color: "#c8d8a8" }}>Wave {MUT_WAVE} beaten! John's hemp threw a sprout. Pick the strain it grows into — a second plant joins the first.</div>
+        <div style={{ display: "flex", flexDirection: land ? "row" : "column", gap: 8 }}>
+          {hud.mutOffer.map((st, i) => { const m = mutInfo(st); return (
+            <button key={st} type="button" data-testid={"mut-" + st} onClick={() => { const s = sim.current; if (s) { takeMutation(s, i); bump(); } }}
+              style={{ flex: 1, textAlign: "left", background: STRAIN_COL[st].bg, border: "2px solid " + STRAIN_COL[st].edge, borderRadius: 12, padding: "8px 10px", color: "#f3e6c8", cursor: "pointer" }}>
+              <div style={{ fontWeight: 800, fontSize: 14 }}>{STRAINS[st].name} sprout</div>
+              <div style={{ fontSize: 11, lineHeight: 1.3, color: "#c9b48a" }}>{STRAINS[st].tag}</div>
+              <div style={{ fontSize: 12, lineHeight: 1.35, marginTop: 3 }}>{m.line1}</div>
+              <div style={{ fontSize: 11, lineHeight: 1.35, marginTop: 3, color: "#d8c49a" }}>{m.line2}</div>
+            </button>
+          ); })}
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   const shop = playHud && hud.screen === "play" && !hud.cut ? (
     <div data-testid="shop" style={{ display: "flex", flexDirection: land ? "column" : "row", gap: 6, overflowX: land ? "hidden" : "auto", overflowY: land ? "auto" : "hidden", maxHeight: land ? "100%" : undefined, paddingBottom: 2 }}>
-      {towersFor(hud.strain).map(shopBtn)}
+      {towersFor(hud.strain, hud.mut).map(shopBtn)}
     </div>
   ) : null;
 
@@ -6000,6 +6093,7 @@ export default function CowboyJohnsCropDefense() {
       <p>Pick a tower in the shop, then drag it onto the field. A ghost and range circle follow your pointer or finger — green is a valid spot, red is not. Release to set it down, then Confirm ✓ to plant or Cancel ✗ to put it back. You can drag a pending tower again to nudge it before you confirm. Sticky Traps must sit <b>on</b> the path; everything else sits off it. Tap a placed tower to upgrade or sell. Tapping a shop item or seed also shows a short card with what it does, what it is good against and its key numbers; tap anywhere else to close it.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Harvest Blessings</h3>
       <p>Every 5th wave you clear (5, 10, 15…) the field offers three random gifts — pick one: <b>Green Thumb</b> (your next upgrade is free), <b>Dust Storm</b> (2 charges: all pests at 60% speed for 8 s), <b>Scarecrow's Ward</b> (the plant ignores the next 6 regular pests that reach it), <b>Sun-Kissed</b> (+15% damage for one tower type), <b>John's Lasso</b> (3 charges: stun the toughest pest) or <b>Deep Roots</b> (+10 max health, heal 15). Active blessings show as small chips in the top-left of the field; tap one for its card, and use abilities from there. They are kept in your save.</p>
+      <p>Beat wave 10 and John's plant mutates once: pick one of the other two strains and a second plant of that strain sprouts beside the pot. It spreads that strain's crop effect around the plant and unlocks that strain's tower. The card comes right after the wave-10 Harvest Blessing.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Strain and planting</h3>
       <p>A new farm starts by picking a strain. <b>Sativa</b> unlocks the Hummingbird Feeder (fast, long-reaching, hits flyers) and the Sunflower crop (nearby towers strike 6% faster). <b>Indica</b> unlocks the Garlic Smudge Pot (calming smoke that slows and stings every pest nearby) and the Lavender crop (pests near it crawl 14% slower). <b>Ruderalis</b>, the wild third strain, unlocks the Burdock Burr Sling (burrs that make pests take extra damage from everything) and the Stinging Nettle crop (every pest in its ring, flyers too, takes 12% more damage). Before wave 1 you plant two crops on open ground — Clover Cover pays $10 per cleared wave — then press <b>Start Waves</b>.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Upgrades</h3>
@@ -6095,6 +6189,7 @@ export default function CowboyJohnsCropDefense() {
               {infoBox}
               {chipRow}
               {blessCard}
+              {mutCard}
               {hud.pendingPlace && !hud.pendingPlace.drag && hud.screen === "play" && !hud.cut && (() => {
                 const v = view.current;
                 const cssW = v.ox * 2 + WW * v.scale;
