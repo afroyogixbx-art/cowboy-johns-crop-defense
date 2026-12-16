@@ -16,6 +16,7 @@ const PORT = Number(process.env.PLAYTEST_PORT || 4191);
 const CHROME = process.env.CHROME || "/usr/bin/google-chrome";
 const SHOTS = process.env.SHOTS || "";
 const ONLY_SHOTS = process.env.ONLY_SHOTS === "1";
+const SHOTS_V5 = process.env.SHOTS_V5 || "";
 
 function waitPort(port, ms) {
   const t0 = Date.now();
@@ -472,6 +473,61 @@ try {
     });
     check("martin: Ground Swoop upgrade lets it hit ground pests", upg.every(Boolean) && r2 >= 1, "hit " + r2 + " upg " + JSON.stringify(upg) + " " + JSON.stringify((await api(page, "window.__CJCD.dbg()")).towers));
     check("martin: no page errors", errs.length === 0, errs.join(" | "));
+    await page.browserContext().close();
+  }
+
+  console.log("v5: Ruderalis strain (Stinging Nettle + Burdock Burr Sling)");
+  {
+    const { page, errs } = await open(390, 844);
+    await tap(page, "new-game"); await sleep(250);
+    if (await has(page, "confirm-new")) await tap(page, "confirm-new");
+    for (let i = 0; i < 3; i++) { await api(page, "window.__CJCD.skipIntro()"); await tap(page, "skip-intro"); await tap(page, "skip-joe"); await sleep(120); }
+    const cards = await page.$$eval('[data-testid^="strain-"]', (els) => els.map((e) => e.getAttribute("data-testid")));
+    check("ruderalis: strain picker offers three strains", ["strain-sativa", "strain-indica", "strain-ruderalis"].every((k) => cards.indexOf(k) >= 0), JSON.stringify(cards));
+    const rtxt = await page.$eval('[data-testid="strain-ruderalis"]', (el) => el.textContent || "").catch(() => "");
+    check("ruderalis: card shows its own tower and crop", /Ruderalis/.test(rtxt) && /Burdock Burr Sling/.test(rtxt) && /Stinging Nettle/.test(rtxt), rtxt.slice(0, 160));
+    await tap(page, "strain-ruderalis");
+    check("ruderalis: selectable in the planting phase (nettle seed shown)", (await api(page, "window.__CJCD.get()")).strain === "ruderalis" && (await has(page, "seed-ruderalCrop")) && !(await has(page, "seed-sativaCrop")) && !(await has(page, "seed-indicaCrop")));
+    if (SHOTS_V5) { await tap(page, "seed-ruderalCrop"); await api(page, "window.__CJCD.plantCrop('ruderalCrop', 300, 310)"); await sleep(1200); await page.screenshot({ path: SHOTS_V5 + "-hybrid-planting.png" }); }
+    else await api(page, "window.__CJCD.plantCrop('ruderalCrop', 300, 310)");
+    await api(page, "window.__CJCD.finishPlanting()");
+    await api(page, "window.__CJCD.setWave(1)");
+    await api(page, "window.__CJCD.cash(500000)");
+    check("ruderalis: shop has the Burdock Burr Sling and no other strain tower", (await has(page, "shop-burdock")) && !(await has(page, "shop-hummingbird")) && !(await has(page, "shop-garlic")));
+    const pb = await api(page, "window.__CJCD.place('burdock', 620, 300)");
+    const ph = await api(page, "window.__CJCD.place('hummingbird', 680, 360)");
+    check("ruderalis: burdock placeable, other strains' towers are not", pb === "ok" && ph === "fail", pb + "/" + ph);
+    await api(page, "window.__CJCD.spawn('king', 1, 150)");
+    await api(page, "window.__CJCD.spawn('locust', 1, 170)");
+    await api(page, "window.__CJCD.spawn('king', 1, 560)");
+    const r = await page.evaluate(async () => {
+      const C = window.__CJCD; const out = { stungGround: 0, stungFlyer: 0, burred: 0, probe: null, probeStung: null, outside: null };
+      const t0 = performance.now();
+      while (performance.now() - t0 < 20000) {
+        const d = C.dbg();
+        for (const e of d.enemies) {
+          const nearCrop = Math.hypot(e.x - 300, e.y - 310) < 90;
+          if (e.sting > 0 && nearCrop) { if (e.flying) out.stungFlyer++; else out.stungGround++; if (out.probeStung === null && e.burr === 0) out.probeStung = C.probeDmg(e.id, 100); }
+          if (e.burr > 0 && out.probe === null && e.sting === 0) { out.burred = e.burr; out.probe = C.probeDmg(e.id, 100); }
+          if (e.burr === 0 && e.sting === 0 && out.outside === null && !e.flying) out.outside = C.probeDmg(e.id, 100);
+        }
+        if (out.stungGround && out.stungFlyer && out.probe !== null && out.probeStung !== null && out.outside !== null) break;
+        await new Promise((res) => setTimeout(res, 16));
+      }
+      return out;
+    });
+    check("ruderalis: Stinging Nettle stings ground pests and flyers in its ring", r.stungGround > 0 && r.stungFlyer > 0, JSON.stringify(r));
+    check("ruderalis: a stung pest takes +12% damage (100 -> 112)", Math.abs(r.probeStung - 112) < 0.01 && Math.abs(r.outside - 100) < 0.01, JSON.stringify(r));
+    check("ruderalis: Burdock burrs make a pest take +15% damage (100 -> 115)", Math.abs(r.burred - 0.15) < 0.001 && Math.abs(r.probe - 115) < 0.01, JSON.stringify(r));
+    const ups = await page.evaluate(async () => { const C = window.__CJCD; const o = []; C.selectNear(620, 300); for (const p of [0, 0, 0, 0, 1, 1]) o.push(C.upgrade(p)); await new Promise((res) => setTimeout(res, 600)); return o; });
+    const st = await page.$eval('[data-testid="upgrade-stats"]', (el) => el.textContent || "").catch(() => "");
+    check("ruderalis: Burdock upgrades (4/2) raise the burr to +35% and add a stun", ups.every(Boolean) && /burrs \+35%/.test(st) && /stuns/.test(st), st.slice(0, 200));
+    const code = await api(page, "window.__CJCD.save()");
+    await api(page, "window.__CJCD.load(" + JSON.stringify(code) + ")");
+    const g = await api(page, "window.__CJCD.get()");
+    const dd = await api(page, "window.__CJCD.dbg()");
+    check("ruderalis: strain, nettle and burr sling survive save/load", g.strain === "ruderalis" && dd.crops.some((c) => c.kind === "ruderalCrop") && dd.towers.some((t) => t.kind === "burdock"), JSON.stringify(dd.crops));
+    check("ruderalis: no page errors", errs.length === 0, errs.join(" | "));
     await page.browserContext().close();
   }
 

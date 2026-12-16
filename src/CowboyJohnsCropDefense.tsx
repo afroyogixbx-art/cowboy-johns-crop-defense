@@ -7,9 +7,9 @@ import type { CSSProperties, ChangeEvent, ReactNode } from "./grok";
    ============================================================ */
 
 type Screen = "title" | "help" | "play" | "paused" | "victory" | "defeat";
-type TowerId = "ladybug" | "neem" | "sticky" | "scarecrow" | "mantis" | "predatory" | "uv" | "duster" | "hummingbird" | "garlic" | "martin";
-type Strain = "sativa" | "indica";
-type CropId = "clover" | "sativaCrop" | "indicaCrop";
+type TowerId = "ladybug" | "neem" | "sticky" | "scarecrow" | "mantis" | "predatory" | "uv" | "duster" | "hummingbird" | "garlic" | "martin" | "burdock";
+type Strain = "sativa" | "indica" | "ruderalis";
+type CropId = "clover" | "sativaCrop" | "indicaCrop" | "ruderalCrop";
 interface Crop { id: number; kind: CropId; x: number; y: number; born: number }
 type EnemyId = "mite" | "aphid" | "beetle" | "caterpillar" | "inchworm" | "gnat" | "mildew" | "queen" | "locust" | "king" | "joe";
 type Speaker = "john" | "joe" | "narrator";
@@ -34,6 +34,8 @@ interface TStats {
   spread: number; burn: number; camoDmg: number; permanent: boolean;
   /** Only targets flying pests (Purple Martin House until Ground Swoop). */
   airOnly: boolean;
+  /** Burdock burrs: extra damage taken by a burred pest (0.15 = +15%) and how long a burr sticks. */
+  burr: number; burrT: number;
 }
 interface Tower {
   id: number; kind: TowerId; x: number; y: number; a: number; b: number; tgt: TargetMode;
@@ -44,6 +46,8 @@ interface Enemy {
   stun: number; dots: { dps: number; t: number }[]; armor: number; born: number; leak: number; reward: number;
   flying: boolean; camo: boolean; split?: { id: EnemyId; n: number }; boss: boolean; spawnT: number; hitT: number;
   x: number; y: number; ang: number; spd: number;
+  /** Ruderalis: burr (Burdock) and nettle-sting damage-taken bonuses, with their timers. */
+  vuln?: number; vulnT?: number; stingT?: number;
 }
 interface Shot {
   id: number; x: number; y: number; vx: number; vy: number; dmg: number; pierce: number; splash: number;
@@ -161,6 +165,11 @@ const TOWERS: TowerDef[] = [
       [{ name: "Deep Calm", desc: "The smoke slows pests harder and longer.", cost: 180 }, { name: "Heavy Haze", desc: "A wider cloud that reaches flying pests.", cost: 420 }, { name: "Drowsy Fog", desc: "Pests in the smoke nod off for a moment.", cost: 990 }, { name: "Couch Lock", desc: "A thick, lasting stupor.", cost: 2600 }],
       [{ name: "Pungent", desc: "Stronger, stinging smoke.", cost: 200 }, { name: "Sulfur Mix", desc: "Bites armor and lingers.", cost: 460 }, { name: "Wide Plume", desc: "A bigger cloud that finds mildew.", cost: 1080 }, { name: "Knockout Blend", desc: "A brutal, burning cloud.", cost: 2850 }],
     ] },
+  { id: "burdock", name: "Burdock Burr Sling", short: "Burr Sling", cost: 320, role: "Ruderalis only. Slings hooked burrs that stick to pests — a burred pest takes extra damage from everything.", onPath: false, key: "0", color: "#a0642e", strain: "ruderalis",
+    paths: [
+      [{ name: "Hooked Barbs", desc: "Burrs cling longer and weaken more.", cost: 180 }, { name: "Twin Sling", desc: "Two burrs at once.", cost: 420 }, { name: "Burr Storm", desc: "Burrs burst and stick to every pest nearby.", cost: 1000 }, { name: "Velcro Lock", desc: "Burred pests get stuck fast for a moment.", cost: 2600 }],
+      [{ name: "Heavy Burrs", desc: "+5 damage per burr.", cost: 200 }, { name: "Barbed Hooks", desc: "Burrs tear through armor.", cost: 450 }, { name: "Long Sling", desc: "More range; reaches flyers and mildew.", cost: 1050 }, { name: "Thornstorm", desc: "Brutal burrs that keep tearing.", cost: 2800 }],
+    ] },
 ];
 
 /* ---------- strains & crops (pre-game planting) ---------- */
@@ -169,12 +178,21 @@ const CROPS: Record<CropId, CropDef> = {
   clover: { id: "clover", name: "Clover Cover", short: "Clover", desc: "+$10 every time you clear a wave.", r: 0 },
   sativaCrop: { id: "sativaCrop", name: "Sunflower", short: "Sunflower", desc: "Towers in its glow strike 6% faster.", strain: "sativa", r: 110 },
   indicaCrop: { id: "indicaCrop", name: "Lavender", short: "Lavender", desc: "Pests passing its scent crawl 14% slower.", strain: "indica", r: 110 },
+  ruderalCrop: { id: "ruderalCrop", name: "Stinging Nettle", short: "Nettle", desc: "Pests brushing its stinging hairs take 12% more damage from everything.", strain: "ruderalis", r: 100 },
 };
 const CIDS = Object.keys(CROPS) as CropId[];
-const MAX_CROPS = 2, CLOVER_BONUS = 10, SUN_MUL = 1.06, LAV_MUL = 0.86;
+const MAX_CROPS = 2, CLOVER_BONUS = 10, SUN_MUL = 1.06, LAV_MUL = 0.86, NETTLE_VULN = 0.12;
 const STRAINS: Record<Strain, { name: string; tag: string; tower: TowerId; crop: CropId }> = {
   sativa: { name: "Sativa", tag: "Tall, airy and energetic — speed and reach.", tower: "hummingbird", crop: "sativaCrop" },
   indica: { name: "Indica", tag: "Short, dense and calming — slow, area and staying power.", tower: "garlic", crop: "indicaCrop" },
+  ruderalis: { name: "Ruderalis", tag: "Wild, hardy and self-flowering — thorns and burrs that weaken anything they touch.", tower: "burdock", crop: "ruderalCrop" },
+};
+const STRAIN_IDS: Strain[] = ["sativa", "indica", "ruderalis"];
+/** Card edge, card fill and shop-outline colours per strain (Ruderalis is copper). */
+const STRAIN_COL: Record<Strain, { edge: string; bg: string; line: string }> = {
+  sativa: { edge: "#c8a040", bg: "#33301a", line: "#e0c050" },
+  indica: { edge: "#8a70b8", bg: "#2a2238", line: "#a890d0" },
+  ruderalis: { edge: "#c0683a", bg: "#36221a", line: "#d88050" },
 };
 function cropsFor(strain: Strain | null): CropId[] { return CIDS.filter((k) => !CROPS[k].strain || CROPS[k].strain === strain); }
 function towersFor(strain: Strain | null): TowerDef[] { return TOWERS.filter((d) => !d.strain || d.strain === strain); }
@@ -418,8 +436,8 @@ function digCrop(s: Sim, x: number, y: number): CropDef | null {
 function pickStrain(s: Sim, st: Strain): void {
   if (s.strain) return;
   s.strain = st;
-  if (s.planting) say(s, (st === "sativa" ? "Sativa — tall and quick, like the hummingbirds. " : "Indica — stout and steady, like a slow Sunday. ") + "Now plant a couple crops on open ground, then hit Start Waves.", false, 9, "john");
-  else say(s, (st === "sativa" ? "Sativa it is. " : "Indica it is. ") + "Your new gear's in the shop, farmhand.", false, 7, "john");
+  if (s.planting) say(s, (st === "sativa" ? "Sativa — tall and quick, like the hummingbirds. " : st === "indica" ? "Indica — stout and steady, like a slow Sunday. " : "Ruderalis — wild and stubborn, flowers on its own schedule. ") + "Now plant a couple crops on open ground, then hit Start Waves.", false, 9, "john");
+  else say(s, (st === "sativa" ? "Sativa it is. " : st === "indica" ? "Indica it is. " : "Ruderalis it is. ") + "Your new gear's in the shop, farmhand.", false, 7, "john");
   persist(s);
 }
 function finishPlanting(s: Sim): boolean {
@@ -432,6 +450,15 @@ function finishPlanting(s: Sim): boolean {
 function sunMul(s: Sim, tw: Tower): number {
   for (const c of s.crops) if (c.kind === "sativaCrop" && dist(c.x, c.y, tw.x, tw.y) <= CROPS.sativaCrop.r) return SUN_MUL;
   return 1;
+}
+/** Stinging Nettle: any pest (flyers too) inside its ring is stung for a moment: +12% damage taken. */
+function nettleSting(s: Sim, e: Enemy): void {
+  for (const c of s.crops) {
+    if (c.kind !== "ruderalCrop" || dist(c.x, c.y, e.x, e.y) > CROPS.ruderalCrop.r) continue;
+    if (!e.stingT) addFx(s, e.x, e.y - e.r, "spark", "#e89060", 6, 0.2);
+    e.stingT = 0.3;
+    return;
+  }
 }
 function lavMul(s: Sim, e: Enemy): number {
   if (e.flying) return 1;
@@ -779,7 +806,7 @@ function baseStats(kind: TowerId): TStats {
   const z: TStats = {
     range: 90, rof: 0.7, dmg: 6, air: false, camo: false, pierce: 0, slow: 0, slowT: 0, cone: 0, targets: 1,
     detectAura: 0, dot: 0, dotT: 0, stacks: 1, splash: 0, projectile: false, pSpeed: 420, onPath: false, charges: 0,
-    planeCd: 0, planeDmg: 0, planeN: 0, execute: 0, stun: 0, bounce: 0, bonus: {}, instaSmall: false, spread: 0, burn: 0, camoDmg: 1, permanent: false, airOnly: false,
+    planeCd: 0, planeDmg: 0, planeN: 0, execute: 0, stun: 0, bounce: 0, bonus: {}, instaSmall: false, spread: 0, burn: 0, camoDmg: 1, permanent: false, airOnly: false, burr: 0, burrT: 0,
   };
   if (kind === "ladybug") { z.range = 92; z.rof = 0.7; z.dmg = 6; z.bonus = { mite: 1.6, aphid: 1.45, inchworm: 1.4 }; }
   if (kind === "neem") { z.range = 112; z.rof = 1.1; z.dmg = 3; z.slow = 0.3; z.slowT = 1.5; z.cone = 48; z.targets = 8; }
@@ -789,6 +816,7 @@ function baseStats(kind: TowerId): TStats {
   if (kind === "predatory") { z.range = 102; z.rof = 1.15; z.dmg = 1; z.dot = 5; z.dotT = 3.5; z.stacks = 1; }
   if (kind === "uv") { z.range = 126; z.rof = 0.5; z.dmg = 5; z.air = true; z.camo = true; z.camoDmg = 1.35; }
   if (kind === "duster") { z.range = 40; z.rof = 7; z.dmg = 10; z.air = true; z.planeCd = 7; z.planeDmg = 10; z.planeN = 8; z.splash = 28; }
+  if (kind === "burdock") { z.range = 125; z.rof = 0.9; z.dmg = 6; z.burr = 0.15; z.burrT = 3; }
   if (kind === "martin") { z.range = 140; z.rof = 0.6; z.dmg = 8; z.air = true; z.airOnly = true; z.bonus = { gnat: 1.25, locust: 1.25 }; }
   if (kind === "hummingbird") { z.range = 150; z.rof = 0.34; z.dmg = 5; z.air = true; }
   if (kind === "garlic") { z.range = 82; z.rof = 1.6; z.dmg = 4; z.targets = 12; z.slow = 0.3; z.slowT = 1.6; }
@@ -870,6 +898,15 @@ function statsForBase(kind: TowerId, a: number, b: number): TStats {
     if (B >= 2) { s.pierce = 6; s.splash = 38; }
     if (B >= 3) { s.planeDmg += 16; s.bonus = { beetle: 1.6, king: 1.5, queen: 1.3 }; }
     if (B >= 4) { s.planeDmg += 22; s.dot = 8; s.dotT = 2.5; s.splash = 46; }
+  } else if (kind === "burdock") {
+    if (A >= 1) { s.burr = 0.25; s.burrT = 4; }
+    if (A >= 2) s.targets = 2;
+    if (A >= 3) s.splash = 40;
+    if (A >= 4) { s.stun = 0.4; s.burr = 0.35; }
+    if (B >= 1) s.dmg += 5;
+    if (B >= 2) { s.pierce = 3; s.dmg += 2; }
+    if (B >= 3) { s.range += 30; s.air = true; s.camo = true; }
+    if (B >= 4) { s.dmg += 18; s.dot = 6; s.dotT = 2; }
   } else if (kind === "martin") {
     if (A >= 1) s.rof *= 0.75;
     if (A >= 2) s.targets = 2;
@@ -1095,10 +1132,10 @@ function drawPlantPot(c: CanvasRenderingContext2D, wilt: number): void {
 
 /** John's hemp plant: pot (optional), a real stalk with opposite leaf pairs, a top cola, and the little face. */
 function drawPlant(c: CanvasRenderingContext2D, wilt: number, t: number, strain: Strain | null = null, withPot = true): void {
-  const ind = strain === "indica", sat = strain === "sativa";
-  const broad = ind ? 0.9 : sat ? 0.12 : 0.4;
-  const H = 64 * (ind ? 0.86 : sat ? 1.06 : 1);
-  const healthy = ind ? "#2e7a36" : sat ? "#5cb83e" : "#44a23a";
+  const ind = strain === "indica", sat = strain === "sativa", rud = strain === "ruderalis";
+  const broad = ind ? 0.9 : sat ? 0.12 : rud ? 0.55 : 0.4;
+  const H = 64 * (ind ? 0.86 : sat ? 1.06 : rud ? 0.78 : 1);
+  const healthy = ind ? "#2e7a36" : sat ? "#5cb83e" : rud ? "#7a9e2e" : "#44a23a";
   const col = wilt < 0.25 ? healthy : wilt < 0.5 ? mixHex(healthy, "#a8b030", 0.55) : wilt < 0.75 ? "#b89a32" : "#8a6228";
   const sway = Math.sin(t * 1.6) * 0.04;
   c.save();
@@ -1112,7 +1149,7 @@ function drawPlant(c: CanvasRenderingContext2D, wilt: number, t: number, strain:
     c.stroke();
   }
   // opposite leaf pairs; each node turns 90° from the last (decussate), lower leaves biggest
-  const nodes = ind ? 4 : 5;
+  const nodes = ind ? 4 : rud ? 3 : 5;
   for (let i = 0; i < nodes; i++) {
     const u = 0.16 + i * (0.66 / (nodes - 1));
     const p = stemAt(u);
@@ -1133,7 +1170,7 @@ function drawPlant(c: CanvasRenderingContext2D, wilt: number, t: number, strain:
   // top cola: small leaves around a dense bud with pistils
   const top = stemAt(1);
   for (const a of [-0.75, 0.75, -0.25, 0.25]) drawHempLeaf(c, top.x, top.y + 3, 11, a + wilt * 0.6 * Math.sign(a), col, wilt, broad);
-  const budC = wilt < 0.5 ? (ind ? "#6aa850" : "#96d070") : "#b8a860";
+  const budC = wilt < 0.5 ? (ind ? "#6aa850" : rud ? "#c8a050" : "#96d070") : "#b8a860";
   for (let k = 0; k < 6; k++) {
     const by = top.y + 4 - k * 2.6, bx = top.x + Math.sin(k * 2.1) * 1.6;
     c.beginPath(); c.ellipse(bx, by, 5.4 - k * 0.45, 3.4, 0, 0, Math.PI * 2);
@@ -1223,6 +1260,25 @@ function drawCrop(c: CanvasRenderingContext2D, kind: CropId, t: number, grow: nu
     }
     c.beginPath(); c.arc(hx, hy, 4.4, 0, Math.PI * 2); c.fillStyle = goldGrad(c, hx, hy, 5, "#7a4a1c", "#2a1606"); c.fill();
     if (SETTINGS.hd) { c.fillStyle = "rgba(240,200,120,0.5)"; for (let k = 0; k < 14; k++) { const a = k * 2.4, r = Math.sqrt(k) * 1.1; c.beginPath(); c.arc(hx + Math.cos(a) * r, hy + Math.sin(a) * r, 0.4, 0, Math.PI * 2); c.fill(); } }
+  } else if (kind === "ruderalCrop") {
+    // stinging nettle: upright stems with opposite, saw-toothed leaves, fine hairs and drooping green catkins
+    for (const [sx, sh] of [[-4, 15], [1, 18], [5, 13]] as [number, number][]) {
+      const tip = sx * 1.3 + w * 2 * (sh / 16);
+      c.strokeStyle = "#3e5a22"; c.lineWidth = 1.2; c.beginPath(); c.moveTo(sx * 0.5, 2); c.quadraticCurveTo(sx, -sh * 0.5, tip, -sh); c.stroke();
+      for (let j = 0; j < 3; j++) {
+        const u = 0.35 + j * 0.22, nx = sx * 0.5 + (tip - sx * 0.5) * u, ny = 2 - (sh + 2) * u, ls = 4.2 - j * 0.9;
+        for (const sd of [-1, 1]) {
+          c.save(); c.translate(nx, ny); c.rotate(sd * (1.0 - j * 0.15) + w * 0.05);
+          c.beginPath(); c.moveTo(0, 0);
+          for (let k = 0; k <= 4; k++) { const v = k / 4; c.lineTo(-ls * 0.55 * Math.sin(v * Math.PI) - (k % 2) * 0.6, -ls * 1.6 * v); }
+          for (let k = 4; k >= 0; k--) { const v = k / 4; c.lineTo(ls * 0.55 * Math.sin(v * Math.PI) + (k % 2) * 0.6, -ls * 1.6 * v); }
+          c.closePath(); c.fillStyle = goldGrad(c, 0, -ls * 0.8, ls * 1.2, "#6a9a3a", "#24461a"); c.fill();
+          c.restore();
+        }
+        if (j === 1) { c.strokeStyle = "#9ab860"; c.lineWidth = 0.6; c.beginPath(); c.moveTo(nx, ny); c.quadraticCurveTo(nx + 3, ny + 1, nx + 3.5, ny + 4); c.stroke(); }
+      }
+      if (SETTINGS.hd) { c.strokeStyle = "rgba(240,250,220,0.55)"; c.lineWidth = 0.4; for (let k = 0; k < 5; k++) { const v = 0.2 + k * 0.15, hx = sx * 0.5 + (tip - sx * 0.5) * v, hy = 2 - (sh + 2) * v; c.beginPath(); c.moveTo(hx, hy); c.lineTo(hx + 1.2, hy - 0.8); c.stroke(); } }
+    }
   } else {
     c.lineCap = "round";
     for (let k = 0; k < 9; k++) { const a = -Math.PI / 2 + (k - 4) * 0.28; c.strokeStyle = k % 2 ? "#8aa888" : "#6a8a6a"; c.lineWidth = 1.3; c.beginPath(); c.moveTo(0, 2); c.lineTo(Math.cos(a) * 9, 2 + Math.sin(a) * 6); c.stroke(); }
@@ -2996,6 +3052,35 @@ function drawMartinTower(c: CanvasRenderingContext2D, a: number, b: number, t: n
   }
 }
 
+/** Burdock Burr Sling: a forked-branch sling in a clump of broad burdock leaves, loaded with hooked burrs. */
+function drawBurr(c: CanvasRenderingContext2D, x: number, y: number, r: number): void {
+  c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fillStyle = goldGrad(c, x - r * 0.3, y - r * 0.3, r * 1.3, "#c08a50", "#4a2a12"); c.fill();
+  c.strokeStyle = "#5a3616"; c.lineWidth = 0.6;
+  for (let k = 0; k < 10; k++) { const a = k * 0.628; c.beginPath(); c.moveTo(x + Math.cos(a) * r, y + Math.sin(a) * r); c.lineTo(x + Math.cos(a) * (r + 1.8), y + Math.sin(a) * (r + 1.8)); c.stroke(); }
+  c.fillStyle = "#b070c0"; c.beginPath(); c.arc(x, y - r * 0.7, r * 0.38, 0, Math.PI * 2); c.fill();
+}
+function drawBurdockTower(c: CanvasRenderingContext2D, a: number, b: number, t: number, anim: number, ang: number): void {
+  castShadow(c, 6, 10, 15, 7, 0.36);
+  const w = Math.sin(t * 1.3) * 0.06;
+  for (const [lx, la, ls] of [[-8, -0.9, 1], [8, 0.9, 1], [-3, -0.3, 0.8], [4, 0.4, 0.75]] as [number, number, number][]) {
+    c.save(); c.translate(lx * 0.4, 7); c.rotate(la + w); c.scale(ls, ls);
+    c.beginPath(); c.moveTo(0, 0); c.quadraticCurveTo(-7, -7, 0, -16); c.quadraticCurveTo(7, -7, 0, 0);
+    c.fillStyle = goldGrad(c, -2, -8, 10, "#7aa850", "#2e5a1e"); c.fill();
+    c.strokeStyle = "rgba(220,240,190,0.5)"; c.lineWidth = 0.6; c.beginPath(); c.moveTo(0, -1); c.lineTo(0, -14); c.stroke();
+    c.restore();
+  }
+  // forked branch sling
+  c.strokeStyle = "#5a3a1c"; c.lineCap = "round"; c.lineWidth = 3;
+  c.beginPath(); c.moveTo(0, 8); c.lineTo(0, -6); c.moveTo(0, -6); c.lineTo(-6, -15); c.moveTo(0, -6); c.lineTo(6, -15); c.stroke();
+  const pull = anim > 0 ? -Math.sin(Math.PI * (anim / 0.32)) * 5 : 2;
+  const px = Math.cos(ang) * pull, py = -13 + Math.sin(ang) * pull;
+  c.strokeStyle = "#d8c8a0"; c.lineWidth = 0.9;
+  c.beginPath(); c.moveTo(-6, -15); c.lineTo(px, py); c.lineTo(6, -15); c.stroke();
+  if (!(anim > 0.16)) drawBurr(c, px, py, 2.6);
+  const pile = 2 + (a >= 2 ? 1 : 0) + (b >= 2 ? 1 : 0);
+  for (let i = 0; i < pile; i++) drawBurr(c, -9 + i * 5.5, 7.5 - (i % 2) * 2, 2.2);
+}
+
 function drawTowerSprite(c: CanvasRenderingContext2D, kind: TowerId, a: number, b: number, t = 0, anim = 0, ang = 0): void {
   if (kind === "ladybug") drawLadybugTower(c, a, b, t, anim, ang);
   else if (kind === "neem") drawNeemTower(c, a, b, t, anim, ang);
@@ -3008,6 +3093,7 @@ function drawTowerSprite(c: CanvasRenderingContext2D, kind: TowerId, a: number, 
   else if (kind === "hummingbird") drawHummingbirdTower(c, a, b, t, anim, ang);
   else if (kind === "garlic") drawGarlicTower(c, a, b, t, anim);
   else if (kind === "martin") drawMartinTower(c, a, b, t, anim, ang);
+  else if (kind === "burdock") drawBurdockTower(c, a, b, t, anim, ang);
 }
 
 function drawPlane(c: CanvasRenderingContext2D, p: Plane): void {
@@ -3836,12 +3922,25 @@ function spawnEnemy(s: Sim, kind: EnemyId, dist0 = 0): Enemy {
 }
 
 function applyDmg(s: Sim, e: Enemy, raw: number, pierce: number, bonus?: number): number {
-  let dmg = raw * (bonus ?? 1);
+  let dmg = raw * (bonus ?? 1) * vulnMul(e);
   const mit = Math.max(0, e.armor - pierce);
   dmg = Math.max(1, dmg - mit);
   e.hp -= dmg;
   e.hitT = 0.12;
   return dmg;
+}
+
+/** Ruderalis: a burred pest takes +burr damage, a nettle-stung pest +12% (they stack). */
+function vulnMul(e: Enemy): number {
+  let m = 1;
+  if (e.vulnT && e.vulnT > 0) m += e.vuln || 0;
+  if (e.stingT && e.stingT > 0) m += NETTLE_VULN;
+  return m;
+}
+function applyBurr(e: Enemy, st: TStats): void {
+  if (st.burr <= 0) return;
+  e.vuln = Math.max(e.vulnT && e.vulnT > 0 ? e.vuln || 0 : 0, st.burr);
+  e.vulnT = Math.max(e.vulnT || 0, st.burrT);
 }
 
 function killEnemy(s: Sim, e: Enemy, from: Tower | null): void {
@@ -4001,6 +4100,7 @@ function hurtWithStats(s: Sim, tw: Tower, st: TStats, e: Enemy, dmgMul = 1): voi
   if (st.slow > 0) { e.slow = Math.max(e.slow, st.slow); e.slowT = Math.max(e.slowT, st.slowT); }
   if (st.stun > 0 && Math.random() < (tw.kind === "neem" ? 0.35 : 1)) e.stun = Math.max(e.stun, st.stun);
   if (st.dot > 0) addDot(e, st.dot, st.dotT, st.stacks);
+  if (st.burr > 0) applyBurr(e, st);
   if (e.hp <= 0) killEnemy(s, e, tw);
 }
 
@@ -4033,6 +4133,23 @@ function fireTower(s: Sim, tw: Tower, st: TStats): void {
       hurtWithStats(s, tw, st, e);
     }
     addFx(s, tw.x + Math.cos(ang) * 20, tw.y + Math.sin(ang) * 20, "spray", "#b6e05a", 22, 0.28, ang);
+    return;
+  }
+  if (tw.kind === "burdock") {
+    const tg = pickTargets(s, tw, st, st.range, st.targets);
+    if (!tg.length) { tw.cd = 0.05; return; }
+    for (const e of tg) {
+      tw.lastAng = angOf(tw.x, tw.y, e.x, e.y);
+      hurtWithStats(s, tw, st, e);
+      addFx(s, e.x, e.y, "spark", "#c08a50", 9, 0.22);
+      if (st.splash > 0) {
+        for (const o of s.enemies) {
+          if (o.id === e.id || !canTarget(st, o, towerDetect(s, tw, o)) || dist(e.x, e.y, o.x, o.y) > st.splash) continue;
+          applyBurr(o, st);
+        }
+        addFx(s, e.x, e.y, "ring", "#c08a50", st.splash, 0.3);
+      }
+    }
     return;
   }
   if (tw.kind === "garlic") {
@@ -4238,6 +4355,9 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   e.slowT -= dt;
   if (e.slowT <= 0) { e.slow = 0; e.slowT = 0; }
   e.stun -= dt;
+  if (e.vulnT) e.vulnT = Math.max(0, e.vulnT - dt);
+  if (e.stingT) e.stingT = Math.max(0, e.stingT - dt);
+  if (s.crops.length) nettleSting(s, e);
   let spd = e.spd * (1 - clamp(e.slow, 0, 0.85));
   if (!e.boss) spd *= earlySpeed(s.wave);
   if (s.crops.length) spd *= lavMul(s, e);
@@ -4526,7 +4646,7 @@ function applySave(d: SaveData): Sim {
   if (d.freeUsed !== undefined) s.freeUsed = !!d.freeUsed;
   else s.freeUsed = d.towers.length > 0 || d.cash > 0 || d.wave > 1;
   // Saves from before strains/crops: no strain (the game asks for one), no planting phase.
-  s.strain = d.strain === "sativa" || d.strain === "indica" ? d.strain : null;
+  s.strain = d.strain && STRAIN_IDS.indexOf(d.strain) >= 0 ? d.strain : null;
   s.crops = [];
   if (Array.isArray(d.crops)) {
     for (const c of d.crops) {
@@ -4672,9 +4792,9 @@ function drawFrame(c: CanvasRenderingContext2D, s: Sim, cssW: number, cssH: numb
     c.save(); c.translate(cr.x, cr.y);
     const showRing = CROPS[cr.kind].r > 0 && (s.planting || s.selCrop === cr.id);
     if (showRing) {
-      const lav = cr.kind === "indicaCrop";
-      if (s.selCrop === cr.id) { c.fillStyle = lav ? "rgba(170,120,230,0.12)" : "rgba(255,220,90,0.10)"; c.beginPath(); c.arc(0, 0, CROPS[cr.kind].r, 0, Math.PI * 2); c.fill(); }
-      c.setLineDash([5, 5]); c.strokeStyle = lav ? "rgba(196,160,255,0.75)" : "rgba(255,240,180,0.55)"; c.lineWidth = s.selCrop === cr.id ? 2.5 : 1.5; c.beginPath(); c.arc(0, 0, CROPS[cr.kind].r, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+      const lav = cr.kind === "indicaCrop", net = cr.kind === "ruderalCrop";
+      if (s.selCrop === cr.id) { c.fillStyle = lav ? "rgba(170,120,230,0.12)" : net ? "rgba(216,128,80,0.12)" : "rgba(255,220,90,0.10)"; c.beginPath(); c.arc(0, 0, CROPS[cr.kind].r, 0, Math.PI * 2); c.fill(); }
+      c.setLineDash([5, 5]); c.strokeStyle = lav ? "rgba(196,160,255,0.75)" : net ? "rgba(232,150,96,0.75)" : "rgba(255,240,180,0.55)"; c.lineWidth = s.selCrop === cr.id ? 2.5 : 1.5; c.beginPath(); c.arc(0, 0, CROPS[cr.kind].r, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
     }
     c.scale(1.3, 1.3);
     drawCrop(c, cr.kind, s.time + cr.id, clamp((s.time - cr.born) / 2.5, 0, 1));
@@ -4839,6 +4959,7 @@ const GOOD_VS: Record<TowerId, string> = {
   hummingbird: "Fast, long-reaching jabs that are great against flyers.",
   garlic: "Best at a bend where pests bunch up — it slows whole packs at once.",
   martin: "The early answer to gnats and locusts. Useless on ground pests until Ground Swoop.",
+  burdock: "Pairs with your hard hitters: burred pests take extra damage from every tower.",
 };
 function fmtS(n: number): string { return (Math.round(n * 100) / 100).toString(); }
 /** One plain line of key numbers for a tower at a given tier. */
@@ -4855,6 +4976,7 @@ function towerStatLine(kind: TowerId, a = 0, b = 0, withCost = true): string {
   if (st.dot > 0) parts.push("+" + st.dot + "/s for " + fmtS(st.dotT) + "s");
   if (st.slow > 0) parts.push("slows " + Math.round(st.slow * 100) + "%");
   if (st.stun > 0) parts.push("stuns");
+  if (st.burr > 0) parts.push("burrs +" + Math.round(st.burr * 100) + "% dmg taken for " + fmtS(st.burrT) + "s");
   if (st.pierce > 0) parts.push("pierces armor");
   parts.push(st.airOnly ? "flyers only" : st.air ? "hits flyers" : "can't hit flyers");
   if (st.camo) parts.push("sees mildew");
@@ -4873,6 +4995,8 @@ function upgradeDeltaLine(kind: TowerId, a: number, b: number, path: 0 | 1): str
   if (s1.dot !== s0.dot) out.push("poison " + s0.dot + "→" + s1.dot + "/s");
   if (s1.slow !== s0.slow) out.push("slow " + Math.round(s0.slow * 100) + "→" + Math.round(s1.slow * 100) + "%");
   if (s1.stun > s0.stun) out.push("stun " + fmtS(s1.stun) + "s");
+  if (s1.burr !== s0.burr) out.push("burr +" + Math.round(s0.burr * 100) + "→" + Math.round(s1.burr * 100) + "%");
+  if (s1.splash !== s0.splash && kind === "burdock") out.push("burrs burst " + s1.splash);
   if (s1.pierce > s0.pierce) out.push("armor pierce " + s1.pierce);
   if (s1.charges !== s0.charges && kind === "sticky") out.push(s1.permanent ? "never wears out" : "catches " + s0.charges + "→" + s1.charges);
   if (s1.air && !s0.air) out.push("now hits flyers");
@@ -4889,7 +5013,7 @@ function itemInfo(key: string): { title: string; line1: string; line2: string } 
   }
   if (kind === "crop" && CIDS.indexOf(id as CropId) >= 0) {
     const c = CROPS[id as CropId];
-    const line2 = c.r > 0 ? "Planted before wave 1 · reach " + c.r + (c.id === "indicaCrop" ? " · ground pests only" : " · affects towers inside the ring") : "Planted before wave 1 · works from anywhere on the farm";
+    const line2 = c.r > 0 ? "Planted before wave 1 · reach " + c.r + (c.id === "indicaCrop" ? " · ground pests only" : c.id === "ruderalCrop" ? " · every pest in the ring, flyers too" : " · affects towers inside the ring") : "Planted before wave 1 · works from anywhere on the farm";
     return { title: c.name + (c.strain ? " · " + STRAINS[c.strain].name + " only" : ""), line1: c.desc, line2 };
   }
   return null;
@@ -5385,6 +5509,7 @@ export default function CowboyJohnsCropDefense() {
       plantCrop: (kind: string, x: number, y: number) => string;
       finishPlanting: () => boolean;
       digAt: (x: number, y: number) => boolean;
+      probeDmg: (id: number, raw: number) => number;
       dbg: () => Record<string, unknown>;
       encodeLegacy: (d: SaveData) => string;
     };
@@ -5421,10 +5546,11 @@ export default function CowboyJohnsCropDefense() {
       save: () => { const s = sim.current; if (!s) return ""; persist(s); return exportCodeFrom(simToSave(s)); },
       load: (code: string) => { const d = parseCode(code); if (!d) return "bad"; sim.current = applySave(d); bump(); return "ok"; },
       skipIntro: () => { const s = sim.current; if (s) { s.john = null; s.intro = false; bump(); } },
-      pickStrain: (st: string) => { const s = sim.current; if (!s || (st !== "sativa" && st !== "indica")) return false; pickStrain(s, st); bump(); return s.strain === st; },
+      pickStrain: (st: string) => { const s = sim.current; if (!s || STRAIN_IDS.indexOf(st as Strain) < 0) return false; pickStrain(s, st as Strain); bump(); return s.strain === st; },
       plantCrop: (kind: string, x: number, y: number) => { const s = sim.current; if (!s || CIDS.indexOf(kind as CropId) < 0) return "bad"; const ok = plantCrop(s, kind as CropId, x, y); bump(); return ok ? "ok" : "fail"; },
       finishPlanting: () => { const s = sim.current; if (!s) return false; const ok = finishPlanting(s); bump(); return ok; },
-      dbg: () => { const s = sim.current; if (!s) return {}; return { time: s.time, plen: PLEN, enemies: s.enemies.map((e) => ({ id: e.id, kind: e.kind, dist: e.dist, hp: e.hp, max: e.max, slow: e.slow, stun: e.stun, x: e.x, y: e.y, flying: e.flying })), towers: s.towers.map((t) => ({ id: t.id, kind: t.kind, x: t.x, y: t.y, cd: t.cd, a: t.a, b: t.b })), crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })) }; },
+      dbg: () => { const s = sim.current; if (!s) return {}; return { time: s.time, plen: PLEN, enemies: s.enemies.map((e) => ({ id: e.id, kind: e.kind, dist: e.dist, hp: e.hp, max: e.max, slow: e.slow, stun: e.stun, x: e.x, y: e.y, flying: e.flying, sting: e.stingT || 0, burr: e.vulnT ? e.vuln || 0 : 0 })), towers: s.towers.map((t) => ({ id: t.id, kind: t.kind, x: t.x, y: t.y, cd: t.cd, a: t.a, b: t.b })), crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })) }; },
+      probeDmg: (id: number, raw: number) => { const s = sim.current; const e = s?.enemies.find((o) => o.id === id); if (!s || !e) return -1; const hp = e.hp; applyDmg(s, e, raw, 99); const d = hp - e.hp; e.hp = hp; return d; },
       digAt: (x: number, y: number) => { const s = sim.current; if (!s) return false; const ok = !!digCrop(s, x, y); bump(); return ok; },
       encodeLegacy: (d: SaveData) => exportCodeFrom(d),
       setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; s.blessOffer = null; applyStoryAfterWave(s); bump(); },
@@ -5520,7 +5646,7 @@ export default function CowboyJohnsCropDefense() {
         borderRadius: 12, border: `2px solid ${on ? t.border.focus : t.border.default}`,
         background: on ? t.fill.accentSubtle : t.fill.secondary, color: t.text.primary,
         padding: 6, cursor: "pointer", textAlign: "center", fontFamily: "inherit",
-        opacity: afford ? 1 : 0.55, boxShadow: d.strain ? `inset 0 0 0 1px ${d.strain === "sativa" ? "#e0c050" : "#a890d0"}` : undefined,
+        opacity: afford ? 1 : 0.55, boxShadow: d.strain ? `inset 0 0 0 1px ${STRAIN_COL[d.strain].line}` : undefined,
       }}>
         <div style={{ height: 36, display: "flex", alignItems: "center", justifyContent: "center" }}>
           <ShopIcon kind={d.id} />
@@ -5797,7 +5923,7 @@ export default function CowboyJohnsCropDefense() {
         return (
           <button type="button" key={st} data-testid={`strain-${st}`} onClick={() => { const s = sim.current; if (s) { pickStrain(s, st); bump(); } }} style={{
             flex: "1 1 0", minWidth: 0, textAlign: "left", borderRadius: 14, padding: 10, cursor: "pointer", fontFamily: "inherit",
-            border: `2px solid ${st === "sativa" ? "#c8a040" : "#8a70b8"}`, background: st === "sativa" ? "#33301a" : "#2a2238", color: "#f3e6c8",
+            border: `2px solid ${STRAIN_COL[st].edge}`, background: STRAIN_COL[st].bg, color: "#f3e6c8",
             display: "flex", flexDirection: "column", gap: 6,
           }}>
             <span style={{ fontFamily: "Georgia, serif", fontSize: 20, fontWeight: 800 }}>{d.name}</span>
@@ -5810,7 +5936,7 @@ export default function CowboyJohnsCropDefense() {
       return (
         <Modal title="Pick your strain" test="strain-pick">
           <div style={{ fontSize: 13, color: t.text.secondary, marginBottom: 10 }}>{hud.wave > 1 || hud.planting === false ? "This farm was started before strains existed. Pick one — it adds one tower and one crop; nothing you've built changes." : "Your pick sets what John's hemp grows into and unlocks one extra tower and one extra crop. Everything else is shared."}</div>
-          <div style={{ display: "flex", flexDirection: vp.w < 420 ? "column" : "row", gap: 8 }}>{card("sativa")}{card("indica")}</div>
+          <div style={{ display: "flex", flexDirection: vp.w < 420 ? "column" : "row", gap: 8 }}>{STRAIN_IDS.map(card)}</div>
         </Modal>
       );
     }
@@ -5875,7 +6001,7 @@ export default function CowboyJohnsCropDefense() {
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Harvest Blessings</h3>
       <p>Every 5th wave you clear (5, 10, 15…) the field offers three random gifts — pick one: <b>Green Thumb</b> (your next upgrade is free), <b>Dust Storm</b> (2 charges: all pests at 60% speed for 8 s), <b>Scarecrow's Ward</b> (the plant ignores the next 6 regular pests that reach it), <b>Sun-Kissed</b> (+15% damage for one tower type), <b>John's Lasso</b> (3 charges: stun the toughest pest) or <b>Deep Roots</b> (+10 max health, heal 15). Active blessings show as small chips in the top-left of the field; tap one for its card, and use abilities from there. They are kept in your save.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Strain and planting</h3>
-      <p>A new farm starts by picking a strain. <b>Sativa</b> unlocks the Hummingbird Feeder (fast, long-reaching, hits flyers) and the Sunflower crop (nearby towers strike 6% faster). <b>Indica</b> unlocks the Garlic Smudge Pot (calming smoke that slows and stings every pest nearby) and the Lavender crop (pests near it crawl 14% slower). Before wave 1 you plant two crops on open ground — Clover Cover pays $10 per cleared wave — then press <b>Start Waves</b>.</p>
+      <p>A new farm starts by picking a strain. <b>Sativa</b> unlocks the Hummingbird Feeder (fast, long-reaching, hits flyers) and the Sunflower crop (nearby towers strike 6% faster). <b>Indica</b> unlocks the Garlic Smudge Pot (calming smoke that slows and stings every pest nearby) and the Lavender crop (pests near it crawl 14% slower). <b>Ruderalis</b>, the wild third strain, unlocks the Burdock Burr Sling (burrs that make pests take extra damage from everything) and the Stinging Nettle crop (every pest in its ring, flyers too, takes 12% more damage). Before wave 1 you plant two crops on open ground — Clover Cover pays $10 per cleared wave — then press <b>Start Waves</b>.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Upgrades</h3>
       <p>Each tower has two paths of four tiers. You can take one path all the way to 4 and the other up to 2 (4/2 or 2/4). Selling refunds 100% of what you spent, including every upgrade.</p>
       <h3 style={{ color: t.text.warning, fontSize: 16 }}>Pests</h3>
