@@ -1,5 +1,14 @@
 import { useState, useEffect, useRef, useCallback, useGrokTheme } from "./grok";
 import type { CSSProperties, ChangeEvent, ReactNode } from "./grok";
+import { DEFAULT_FPS_LOOK, FPS_STRAIN_PERKS, GUN_UPGRADES, normalizeGunState, normalizeLookSettings } from "./fps/fpsTypes";
+import type { FpsGunState, FpsLookSettings, GameMode, GunUpgradeId } from "./fps/fpsTypes";
+import { FpsGamepadPoller } from "./fps/fpsGamepad";
+import type { VirtualGamepadOverride } from "./fps/fpsGamepad";
+import { createFpsState, ensureFpsEnemyMeta, fireFpsGun, getCombinedStrainPerks, gunUpgradeCost, stepPlayerMovementAndLook, updateFpsAimTargets } from "./fps/fpsEngine";
+import type { FpsSimEnemy, FpsState } from "./fps/fpsEngine";
+import { FpsWorldRenderer } from "./fps/fpsRenderer";
+import { FpsHud } from "./fps/fpsHud";
+import type { FpsPlacedTowerInfo, FpsTowerOption } from "./fps/fpsHud";
 
 /* ============================================================
    Cowboy John's Crop Defense
@@ -74,6 +83,8 @@ interface SaveData {
   blessings?: BlessPick[]; bc?: BlessCharges; blessOffer?: BlessPick[] | null;
   /** Wave-10 plant mutation (added later; old saves have none). */
   mut?: Strain; mutOffer?: Strain[] | null;
+  /** Optional First-Person mode & gun upgrades (old saves omit these). */
+  mode?: GameMode; gun?: FpsGunState;
 }
 type BlessId = "tier" | "dust" | "shield" | "buff" | "lasso" | "roots";
 interface BlessPick { id: BlessId; kind?: TowerId }
@@ -93,6 +104,8 @@ interface Sim {
   blessings: BlessPick[]; bc: BlessCharges; blessOffer: BlessPick[] | null; dustT: number;
   /** Wave-10 plant mutation: the second strain growing beside the plant, the open pick card, and when it sprouted (not saved). */
   mut: Strain | null; mutOffer: Strain[] | null; mutBorn: number;
+  /** First-Person shooter mode flag and runtime FPS state. */
+  fpsMode: boolean; fps: FpsState;
 }
 
 const WW = 1000, WH = 800, PATH_W = 44, START_CASH = 0, START_LIVES = 100, MAX_WAVE = 40, SAVE_KEY = "cjcd-save-v1", CODE_PFX = "CJ1.";
@@ -399,7 +412,10 @@ function canPlaceAt(s: Sim, kind: TowerId, x: number, y: number, ignoreId?: numb
   if (x < 0 || y < 0 || x > WW || y > WH) return false;
   const def = TDEF[kind];
   const np = nearPath(x, y);
-  if (def.onPath) {
+  if (s.fpsMode) {
+    if (blockedLand(x, y)) return false;
+    if (dist(x, y, PLANT.x, PLANT.y) < 58) return false;
+  } else if (def.onPath) {
     if (np.d > PATH_W * 0.42) return false;
     if (blockedLand(x, y) && dist(x, y, PLANT.x, PLANT.y) >= 62) {
       // still allow path under the gate
@@ -446,6 +462,14 @@ function digCrop(s: Sim, x: number, y: number): CropDef | null {
 function pickStrain(s: Sim, st: Strain): void {
   if (s.strain) return;
   s.strain = st;
+  if (s.fpsMode) {
+    s.planting = false;
+    s.placingCrop = null;
+    if (st === "indica") { s.maxLives += 20; s.lives += 20; }
+    say(s, (st === "sativa" ? "Sativa locked in — quick feet and fast lever!" : st === "indica" ? "Indica locked in — heavy shots and +20 plant HP!" : "Ruderalis (Hybrid) locked in — crits and 15% off towers!") + " Grab your rifle and start the wave when ready.", false, 8, "john");
+    persist(s);
+    return;
+  }
   if (s.planting) say(s, (st === "sativa" ? "Sativa — tall and quick, like the hummingbirds. " : st === "indica" ? "Indica — stout and steady, like a slow Sunday. " : "Ruderalis — wild and stubborn, flowers on its own schedule. ") + "Now plant a couple crops on open ground, then hit Start Waves.", false, 9, "john");
   else say(s, (st === "sativa" ? "Sativa it is. " : st === "indica" ? "Indica it is. " : "Ruderalis it is. ") + "Your new gear's in the shop, farmhand.", false, 7, "john");
   persist(s);
@@ -524,6 +548,7 @@ function simToSave(s: Sim): SaveData {
     strain: s.strain ?? undefined, crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })), planting: s.planting,
     blessings: s.blessings.map((b) => ({ ...b })), bc: { ...s.bc }, blessOffer: s.blessOffer ? s.blessOffer.map((b) => ({ ...b })) : null,
     mut: s.mut ?? undefined, mutOffer: s.mutOffer ? s.mutOffer.slice() : null,
+    mode: s.fpsMode ? "fps" : "td", gun: { ...s.fps.gun },
   };
 }
 function exportCodeFrom(data: SaveData): string {
@@ -560,18 +585,21 @@ function loadSaved(): SaveData | null {
 
 const SETTINGS_KEY = "cjcd-settings-v1";
 type SpeedX = 1 | 2 | 4;
-type Settings = { speed: SpeedX; hd: boolean };
+type Settings = { speed: SpeedX; hd: boolean; mode: GameMode; look: FpsLookSettings };
 function normSpeed(n: unknown): SpeedX { return n === 4 || n === 2 ? n : 1; }
+function normMode(m: unknown): GameMode { return m === "fps" ? "fps" : "td"; }
 function loadSettings(): Settings {
-  const d: Settings = { speed: 1, hd: true };
+  const d: Settings = { speed: 1, hd: true, mode: "td", look: { ...DEFAULT_FPS_LOOK } };
   try {
     const raw = kvGet(SETTINGS_KEY);
     if (!raw) return d;
     const j: unknown = JSON.parse(raw);
     if (j && typeof j === "object") {
-      const o = j as { speed?: unknown; hd?: unknown };
+      const o = j as { speed?: unknown; hd?: unknown; mode?: unknown; look?: Partial<FpsLookSettings> };
       d.speed = normSpeed(o.speed);
       if (typeof o.hd === "boolean") d.hd = o.hd;
+      d.mode = normMode(o.mode);
+      if (o.look && typeof o.look === "object") d.look = normalizeLookSettings(o.look);
     }
   } catch { /* ignore */ }
   return d;
@@ -4453,9 +4481,23 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   if (s.crops.length || s.mut) { const lm = lavMul(s, e); spd *= lm; if (lm < 1) e.calmT = Math.max(e.calmT || 0, 0.3); }
   if (s.dustT > 0) spd *= e.boss ? DUST_BOSS_MUL : DUST_MUL;
   if (e.stun > 0) spd = 0;
-  e.dist += spd * dt;
-  posEnemy(e);
-  if (e.dist >= PLEN - 6) { leakEnemy(s, e); return; }
+  if (s.fpsMode) {
+    const meta = ensureFpsEnemyMeta(s.fps, e, PLANT.x, PLANT.y);
+    const dx = PLANT.x - e.x, dy = PLANT.y - e.y;
+    const rem = Math.hypot(dx, dy);
+    if (rem <= 28) { leakEnemy(s, e); return; }
+    const stepD = Math.min(rem, spd * dt);
+    const nx = dx / rem, ny = dy / rem;
+    const weave = Math.sin(s.time * (e.flying ? 2.6 : 1.5) + meta.weavePhase) * (e.flying ? 0.24 : 0.08);
+    e.x = clamp(e.x + (nx - ny * weave) * stepD, 16, WW - 12);
+    e.y = clamp(e.y + (ny + nx * weave) * stepD, 16, WH - 16);
+    e.ang = Math.atan2(dy, dx);
+    e.dist = clamp((1 - rem / Math.max(80, meta.totalD)) * PLEN, 0, PLEN - 8);
+  } else {
+    e.dist += spd * dt;
+    posEnemy(e);
+    if (e.dist >= PLEN - 6) { leakEnemy(s, e); return; }
+  }
   // queen / king spawn
   if (e.kind === "queen" || e.kind === "king" || e.kind === "joe") {
     e.spawnT -= dt;
@@ -4653,11 +4695,13 @@ function placeTower(s: Sim, kind: TowerId, x: number, y: number): Tower | null {
   const def = TDEF[kind];
   if (def.strain && def.strain !== s.strain && def.strain !== s.mut) return null;
   const free = isFreeStarter(s, kind);
-  if (!free && s.cash < def.cost) return null;
+  const disc = s.fpsMode ? getCombinedStrainPerks(s.strain, s.mut).towerDiscount : 0;
+  const cost = Math.round(def.cost * (1 - disc));
+  if (!free && s.cash < cost) return null;
   const st = statsFor(kind, 0, 0);
-  const tw: Tower = { id: nid(s), kind, x, y, a: 0, b: 0, tgt: "first", cd: 0.3, charges: st.charges, spent: free ? 0 : def.cost, lastAng: 0, anim: 0 };
+  const tw: Tower = { id: nid(s), kind, x, y, a: 0, b: 0, tgt: "first", cd: 0.3, charges: st.charges, spent: free ? 0 : cost, lastAng: 0, anim: 0 };
   if (free) s.freeUsed = true;
-  else s.cash -= def.cost;
+  else s.cash -= cost;
   s.towers.push(tw);
   s.selected = tw.id;
   s.placing = null;
@@ -4671,12 +4715,14 @@ function upgradeTower(s: Sim, tw: Tower, path: 0 | 1): boolean {
   const def = TDEF[tw.kind];
   const tier = path === 0 ? tw.a : tw.b;
   const up = def.paths[path][tier];
+  const disc = s.fpsMode ? getCombinedStrainPerks(s.strain, s.mut).towerDiscount : 0;
+  const upCost = Math.round(up.cost * (1 - disc));
   const free = s.bc.tier > 0;
-  if (!free && s.cash < up.cost) return false;
+  if (!free && s.cash < upCost) return false;
   if (free) { s.bc.tier -= 1; addFloat(s, tw.x, tw.y - 24, "Green Thumb!", "#f0d060"); }
-  else s.cash -= up.cost;
+  else s.cash -= upCost;
   if (path === 0) tw.a += 1; else tw.b += 1;
-  if (!free) tw.spent += up.cost;
+  if (!free) tw.spent += upCost;
   const st = statsFor(tw.kind, tw.a, tw.b);
   if (st.charges && tw.kind === "sticky") tw.charges = st.charges;
   s.dirty = true;
@@ -4704,6 +4750,7 @@ function freshSim(): Sim {
     strain: null, crops: [], planting: true, placingCrop: null, selCrop: null,
     blessings: [], bc: { tier: 0, dust: 0, lasso: 0, shield: 0 }, blessOffer: null, dustT: 0,
     mut: null, mutOffer: null, mutBorn: -99,
+    fpsMode: SETTINGS.mode === "fps", fps: createFpsState(),
   };
   BLESS_SIM = s;
   say(s, JOHN_INTRO, true, 99, "john", "intro");
@@ -4751,7 +4798,9 @@ function applySave(d: SaveData): Sim {
       s.crops.push({ id: nid(s), kind: c.kind, x: c.x, y: c.y, born: -99 });
     }
   }
-  s.planting = d.planting === true && s.wave === 1;
+  s.fpsMode = d.mode === "fps" ? true : d.mode === "td" ? false : SETTINGS.mode === "fps";
+  s.fps = createFpsState(normalizeGunState(d.gun));
+  s.planting = !s.fpsMode && d.planting === true && s.wave === 1;
   s.speed = d.speed === 2 || d.speed === 4 || d.speed === 1 ? normSpeed(d.speed) : SETTINGS.speed;
   setSpeedPref(s.speed);
   s.screen = "play";
@@ -5174,6 +5223,7 @@ type Hud = {
   strain: Strain | null; planting: boolean; crops: number; placingCrop: CropId | null;
   blessOffer: BlessPick[] | null; blessings: BlessPick[]; bc: BlessCharges; dusting: boolean; blessKey: string;
   mut: Strain | null; mutOffer: Strain[] | null; ent: boolean;
+  mode: GameMode; look: FpsLookSettings;
 };
 
 const INIT_HUD: Hud = {
@@ -5183,10 +5233,11 @@ const INIT_HUD: Hud = {
   strain: null, planting: false, crops: 0, placingCrop: null,
   blessOffer: null, blessings: [], bc: { tier: 0, dust: 0, lasso: 0, shield: 0 }, dusting: false, blessKey: "",
   mut: null, mutOffer: null, ent: false,
+  mode: SETTINGS.mode, look: { ...SETTINGS.look },
 };
 
 function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
-  const base: Hud = { ...INIT_HUD, hasSave: !!loadSaved(), hd: SETTINGS.hd, ...extra };
+  const base: Hud = { ...INIT_HUD, hasSave: !!loadSaved(), hd: SETTINGS.hd, mode: SETTINGS.mode, look: { ...SETTINGS.look }, ...extra };
   if (!s) return { ...base, screen: extra.screen ?? "title", showingHelp: extra.showingHelp === true || extra.screen === "help" };
   return {
     ...base,
@@ -5196,6 +5247,7 @@ function snapHud(s: Sim | null, extra: Partial<Hud> = {}): Hud {
     strain: s.strain, planting: s.planting, crops: s.crops.length, placingCrop: s.placingCrop,
     blessOffer: s.blessOffer ? s.blessOffer.map((b) => ({ ...b })) : null, blessings: s.blessings.map((b) => ({ ...b })), bc: { ...s.bc }, dusting: s.dustT > 0, blessKey: blessKeyOf(s),
     mut: s.mut, mutOffer: s.mutOffer ? s.mutOffer.slice() : null, ent: entourageOn(s),
+    mode: s.fpsMode ? "fps" : "td", look: { ...SETTINGS.look },
   };
 }
 
@@ -5276,6 +5328,209 @@ export default function CowboyJohnsCropDefense() {
     window.setTimeout(() => { setHud((h) => h.toast === msg ? { ...h, toast: "" } : h); }, 2400);
   }, [bump]);
 
+  const fpsCanvasRef = useRef<HTMLCanvasElement>(null);
+  const fpsRendererRef = useRef<FpsWorldRenderer | null>(null);
+  const fpsPadRef = useRef<FpsGamepadPoller>(new FpsGamepadPoller());
+  const fpsInputRef = useRef({
+    keys: new Set<string>(),
+    mouseDx: 0,
+    mouseDy: 0,
+    mouseShoot: false,
+    mouseAim: false,
+    touchMoveX: 0,
+    touchMoveY: 0,
+    touchFire: false,
+    dragId: -1,
+    lastX: 0,
+    lastY: 0,
+  });
+  const [fpsShopOpen, setFpsShopOpen] = useState(false);
+  const [fpsLookOpen, setFpsLookOpen] = useState(false);
+  const [fpsInspectId, setFpsInspectId] = useState<number | null>(null);
+  const [, setFpsTick] = useState(0);
+  const fpsModalRef = useRef({ shop: false, look: false, inspect: null as number | null });
+  fpsModalRef.current = { shop: fpsShopOpen, look: fpsLookOpen, inspect: fpsInspectId };
+
+  const setModePref = useCallback((m: GameMode): void => {
+    SETTINGS.mode = m;
+    saveSettings();
+    const s = sim.current;
+    if (s) {
+      s.fpsMode = m === "fps";
+      if (s.fpsMode && s.strain && s.planting) s.planting = false;
+      persist(s);
+    }
+    bump({ mode: m });
+  }, [bump]);
+
+  const updateLookPref = useCallback((patch: Partial<FpsLookSettings>): void => {
+    SETTINGS.look = normalizeLookSettings({ ...SETTINGS.look, ...patch });
+    saveSettings();
+    bump({ look: { ...SETTINGS.look } });
+  }, [bump]);
+
+  const resetLookPref = useCallback((): void => {
+    SETTINGS.look = { ...DEFAULT_FPS_LOOK };
+    saveSettings();
+    bump({ look: { ...SETTINGS.look } });
+  }, [bump]);
+
+  const fpsShootOnce = useCallback((s: Sim): { fired: boolean; hits: number; kills: number } => {
+    const perks = getCombinedStrainPerks(s.strain, s.mut);
+    return fireFpsGun(s.fps, s.enemies as unknown as FpsSimEnemy[], perks, s.time, {
+      isCamoDetected: (e) => {
+        for (const tw of s.towers) {
+          const st = statsFor(tw.kind, tw.a, tw.b);
+          if (st.detectAura > 0 && dist(tw.x, tw.y, e.x, e.y) <= st.detectAura) return true;
+        }
+        return false;
+      },
+      damageEnemy: (e, raw, pierce, bonus) => {
+        const real = e as unknown as Enemy;
+        const wasAlive = real.hp > 0;
+        applyDmg(s, real, raw, pierce, bonus);
+        if (wasAlive && real.hp <= 0) { killEnemy(s, real, null); return true; }
+        return false;
+      },
+      onHint: (msg) => { s.fps.hintText = msg; s.fps.hintT = 2.4; },
+    });
+  }, []);
+
+  const fpsPlaceNow = useCallback((s: Sim): boolean => {
+    const kind = s.fps.build.towerKind as TowerId | null;
+    if (!s.fps.build.active || !kind) return false;
+    const tw = placeTower(s, kind, s.fps.build.previewX, s.fps.build.previewY);
+    if (tw) {
+      s.fps.build.active = false;
+      s.fps.build.towerKind = null;
+      toast("Placed " + TDEF[kind].name + "!");
+      bump();
+      return true;
+    }
+    s.fps.hintText = "Cannot place here or not enough cash.";
+    s.fps.hintT = 1.6;
+    return false;
+  }, [bump, toast]);
+
+  const fpsBuyGun = useCallback((id: GunUpgradeId): boolean => {
+    const s = sim.current; if (!s) return false;
+    const cost = gunUpgradeCost(s.fps.gun, id);
+    if (cost === null || s.cash < cost) return false;
+    s.cash -= cost;
+    s.fps.gun[id] += 1;
+    s.dirty = true;
+    persist(s);
+    toast("Upgraded " + (GUN_UPGRADES.find((u) => u.id === id)?.name ?? id) + "!");
+    bump();
+    return true;
+  }, [bump, toast]);
+
+  const fpsBuySupply = useCallback((kind: "fertilizer" | "overdrive"): boolean => {
+    const s = sim.current; if (!s) return false;
+    if (kind === "fertilizer") {
+      if (s.cash < 120 || s.lives >= s.maxLives) return false;
+      s.cash -= 120;
+      s.lives = Math.min(s.maxLives, s.lives + 15);
+      persist(s);
+      toast("+15 Plant HP!");
+      bump();
+      return true;
+    }
+    if (s.cash < 150) return false;
+    s.cash -= 150;
+    s.fps.player.overdriveT = Math.max(s.fps.player.overdriveT, 15);
+    persist(s);
+    toast("Ammo Overdrive active for 15s!");
+    bump();
+    return true;
+  }, [bump, toast]);
+
+  const stepFpsFrame = useCallback((s: Sim, dt: number): void => {
+    const inp = fpsInputRef.current;
+    const pad = fpsPadRef.current.poll(SETTINGS.look.deadzone);
+    s.fps.padConnected = pad.connected;
+    s.fps.padName = pad.name;
+
+    if (pad.justStart) {
+      if (fpsModalRef.current.shop || fpsModalRef.current.look || fpsModalRef.current.inspect !== null) {
+        setFpsShopOpen(false); setFpsLookOpen(false); setFpsInspectId(null);
+      } else {
+        s.screen = "paused"; bump();
+      }
+      return;
+    }
+    if (pad.justY && s.strain && !s.john?.modal && !s.blessOffer && !s.mutOffer) {
+      setFpsShopOpen((o) => !o);
+      return;
+    }
+    if (pad.justB) {
+      if (fpsModalRef.current.shop || fpsModalRef.current.look || fpsModalRef.current.inspect !== null) {
+        setFpsShopOpen(false); setFpsLookOpen(false); setFpsInspectId(null);
+      } else if (s.fps.build.active) {
+        s.fps.build.active = false; s.fps.build.towerKind = null;
+      }
+      return;
+    }
+    if (pad.justView && !s.waving && s.strain && !s.john?.modal && !s.blessOffer && !s.mutOffer) {
+      startWave(s); bump();
+    }
+
+    const modalBlocked = !!s.john?.modal || !s.strain || !!s.blessOffer || !!s.mutOffer || !!s.cut || fpsModalRef.current.shop || fpsModalRef.current.look || fpsModalRef.current.inspect !== null;
+    if (modalBlocked) {
+      inp.mouseDx = 0; inp.mouseDy = 0;
+      return;
+    }
+
+    const unlocked = towersFor(s.strain, s.mut);
+    if ((pad.justLB || pad.justRB) && unlocked.length > 0) {
+      const curIdx = unlocked.findIndex((d) => d.id === s.fps.build.towerKind);
+      const nextIdx = curIdx < 0 ? 0 : (curIdx + (pad.justRB ? 1 : unlocked.length - 1)) % unlocked.length;
+      s.fps.build.active = true;
+      s.fps.build.towerKind = unlocked[nextIdx].id;
+    }
+    if (pad.justX) {
+      if (s.fps.build.active) fpsPlaceNow(s);
+      else if (s.fps.build.lookedTowerId !== null) setFpsInspectId(s.fps.build.lookedTowerId);
+      else if (unlocked.length > 0) { s.fps.build.active = true; s.fps.build.towerKind = unlocked[0].id; }
+    }
+    if (pad.justA) {
+      if (s.fps.build.active) fpsPlaceNow(s);
+      else if (!s.waving) { startWave(s); bump(); }
+    }
+
+    const keys = inp.keys;
+    const kmx = (keys.has("KeyD") ? 1 : 0) - (keys.has("KeyA") ? 1 : 0);
+    const kmy = (keys.has("KeyS") ? 1 : 0) - (keys.has("KeyW") ? 1 : 0);
+    const klx = (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0);
+    const kly = (keys.has("ArrowDown") ? 1 : 0) - (keys.has("ArrowUp") ? 1 : 0);
+    const perks = getCombinedStrainPerks(s.strain, s.mut);
+
+    stepPlayerMovementAndLook(s.fps, {
+      moveX: clamp(kmx + inp.touchMoveX, -1, 1),
+      moveY: clamp(kmy + inp.touchMoveY, -1, 1),
+      keyLookX: klx,
+      keyLookY: kly,
+      mouseDx: inp.mouseDx,
+      mouseDy: inp.mouseDy,
+      shoot: inp.mouseShoot || inp.touchFire || keys.has("Space"),
+      aim: inp.mouseAim || keys.has("ShiftLeft") || keys.has("ShiftRight"),
+      pad,
+    }, SETTINGS.look, perks, dt);
+    inp.mouseDx = 0; inp.mouseDy = 0;
+
+    updateFpsAimTargets(s.fps, s.towers, (kind, x, y) => canPlaceAt(s, kind as TowerId, x, y));
+
+    const wantShoot = inp.mouseShoot || inp.touchFire || keys.has("Space") || pad.shoot;
+    if (wantShoot) {
+      if (s.fps.build.active) {
+        fpsPlaceNow(s);
+        inp.mouseShoot = false;
+      } else {
+        fpsShootOnce(s);
+      }
+    }
+  }, [bump, fpsPlaceNow, fpsShootOnce]);
+
   const flush = useCallback((): void => { const s = sim.current; if (s && s.screen !== "defeat" && s.screen !== "title") persist(s); }, []);
 
   useEffect(() => {
@@ -5322,7 +5577,44 @@ export default function CowboyJohnsCropDefense() {
       const s = sim.current;
       const cv = canvasRef.current;
       if (s && (s.screen === "play" || s.screen === "paused" || s.screen === "victory" || s.screen === "defeat")) {
-        if (s.screen === "play") step(s, dt);
+        if (s.screen === "play") {
+          step(s, dt);
+          if (s.fpsMode) stepFpsFrame(s, dt);
+        }
+        if (s.fpsMode) {
+          const fcv = fpsCanvasRef.current;
+          if (fcv) {
+            if (!fpsRendererRef.current) {
+              fpsRendererRef.current = new FpsWorldRenderer(fcv, (c, kind, t, hurt) => drawEnemySprite(c, kind as EnemyId, t, hurt));
+            }
+            const r = fcv.getBoundingClientRect();
+            fpsRendererRef.current.resize(Math.max(1, Math.floor(r.width)), Math.max(1, Math.floor(r.height)));
+            const towerColors: Record<string, string> = {};
+            for (const d of TOWERS) towerColors[d.id] = d.color;
+            fpsRendererRef.current.render({
+              fps: s.fps,
+              enemies: s.enemies as unknown as FpsSimEnemy[],
+              towers: s.towers,
+              crops: s.crops,
+              shots: s.shots,
+              strain: s.strain,
+              mut: s.mut,
+              lives: s.lives,
+              maxLives: s.maxLives,
+              time: s.time,
+              towerColors,
+              towerRanges: {},
+            });
+          }
+          const lastTick = (window as unknown as { __cjcdFpsTick?: number }).__cjcdFpsTick ?? 0;
+          if (now - lastTick > 90) {
+            (window as unknown as { __cjcdFpsTick?: number }).__cjcdFpsTick = now;
+            setFpsTick((n) => (n + 1) & 1023);
+          }
+        } else if (fpsRendererRef.current) {
+          fpsRendererRef.current.dispose();
+          fpsRendererRef.current = null;
+        }
         if (cv) {
           const r = cv.getBoundingClientRect();
           const dpr = playDpr();
@@ -5612,6 +5904,41 @@ export default function CowboyJohnsCropDefense() {
   }, [bump, backToMenu, askRestart, cancelRestart]);
 
   useEffect(() => {
+    const onDown = (e: KeyboardEvent): void => {
+      const s = sim.current;
+      if (!s || !s.fpsMode || s.screen !== "play") return;
+      if ((e.target as HTMLElement | null)?.tagName === "TEXTAREA" || (e.target as HTMLElement | null)?.tagName === "INPUT") return;
+      fpsInputRef.current.keys.add(e.code);
+      if (e.code === "KeyB" || e.code === "Tab") { e.preventDefault(); setFpsShopOpen((o) => !o); }
+      else if (e.code === "KeyE" && s.fps.build.lookedTowerId !== null) { setFpsInspectId(s.fps.build.lookedTowerId); }
+      else if (e.code === "KeyG" && !s.waving) { startWave(s); bump(); }
+      else if (e.code === "KeyQ" && s.fps.build.active) { s.fps.build.active = false; s.fps.build.towerKind = null; }
+      else if (e.code.startsWith("Digit")) {
+        const idx = parseInt(e.code.slice(5), 10) - 1;
+        const list = towersFor(s.strain, s.mut);
+        if (idx >= 0 && idx < list.length) { s.fps.build.active = true; s.fps.build.towerKind = list[idx].id; }
+      }
+    };
+    const onUp = (e: KeyboardEvent): void => { fpsInputRef.current.keys.delete(e.code); };
+    const onMove = (e: MouseEvent): void => {
+      if (document.pointerLockElement === fpsCanvasRef.current) {
+        fpsInputRef.current.mouseDx += e.movementX;
+        fpsInputRef.current.mouseDy += e.movementY;
+      }
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    window.addEventListener("mousemove", onMove);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+      window.removeEventListener("mousemove", onMove);
+      fpsRendererRef.current?.dispose();
+      fpsRendererRef.current = null;
+    };
+  }, [bump]);
+
+  useEffect(() => {
     type Api = {
       get: () => Record<string, unknown>;
       cash: (n: number) => void;
@@ -5649,6 +5976,21 @@ export default function CowboyJohnsCropDefense() {
       takeMut: (i: number) => boolean;
       dbg: () => Record<string, unknown>;
       encodeLegacy: (d: SaveData) => string;
+      setMode: (m: GameMode) => GameMode;
+      getMode: () => GameMode;
+      setLook: (patch: Partial<FpsLookSettings>) => FpsLookSettings;
+      getLook: () => FpsLookSettings;
+      setVirtualPad: (v: VirtualGamepadOverride | null) => void;
+      getFps: () => Record<string, unknown>;
+      fpsAim: (x: number, z: number, yaw: number, pitch: number) => void;
+      fpsAimAtEnemy: (enemyId: number) => boolean;
+      fpsShoot: () => { fired: boolean; hits: number; kills: number };
+      fpsBuyGun: (id: GunUpgradeId) => boolean;
+      fpsBuySupply: (kind: "fertilizer" | "overdrive") => boolean;
+      fpsSelectTower: (kind: string | null) => void;
+      fpsPlaceTower: () => boolean;
+      fpsUpgradeTower: (id: number, path: 0 | 1) => boolean;
+      fpsStep: (dt: number) => void;
     };
     const api: Api = {
       get: () => {
@@ -5690,6 +6032,74 @@ export default function CowboyJohnsCropDefense() {
       probeDmg: (id: number, raw: number) => { const s = sim.current; const e = s?.enemies.find((o) => o.id === id); if (!s || !e) return -1; const hp = e.hp; applyDmg(s, e, raw, 99); const d = hp - e.hp; e.hp = hp; return d; },
       digAt: (x: number, y: number) => { const s = sim.current; if (!s) return false; const ok = !!digCrop(s, x, y); bump(); return ok; },
       encodeLegacy: (d: SaveData) => exportCodeFrom(d),
+      setMode: (m: GameMode) => { setModePref(m); return SETTINGS.mode; },
+      getMode: () => SETTINGS.mode,
+      setLook: (patch: Partial<FpsLookSettings>) => { updateLookPref(patch); return { ...SETTINGS.look }; },
+      getLook: () => ({ ...SETTINGS.look }),
+      setVirtualPad: (v: VirtualGamepadOverride | null) => { fpsPadRef.current.setVirtual(v); },
+      getFps: () => {
+        const s = sim.current;
+        if (!s) return { mode: SETTINGS.mode, active: false };
+        const p = s.fps.player;
+        const perks = getCombinedStrainPerks(s.strain, s.mut);
+        return {
+          mode: s.fpsMode ? "fps" : "td",
+          x: p.x, z: p.z, yaw: p.yaw, pitch: p.pitch,
+          smoothYawVel: p.smoothYawVel, smoothPitchVel: p.smoothPitchVel,
+          shotsFired: p.shotsFired, shotsHit: p.shotsHit,
+          killsByGun: p.killsByGun, flyerKillsByGun: p.flyerKillsByGun, groundKillsByGun: p.groundKillsByGun,
+          overdriveT: p.overdriveT,
+          gun: { ...s.fps.gun },
+          perks,
+          build: { ...s.fps.build },
+          padConnected: s.fps.padConnected,
+          webglOk: fpsRendererRef.current?.isWebglOk() ?? false,
+        };
+      },
+      fpsAim: (x: number, z: number, yaw: number, pitch: number) => {
+        const s = sim.current; if (!s) return;
+        s.fps.player.x = x; s.fps.player.z = z; s.fps.player.yaw = yaw; s.fps.player.pitch = pitch;
+        s.fps.player.fireCd = 0;
+        updateFpsAimTargets(s.fps, s.towers, (k, tx, ty) => canPlaceAt(s, k as TowerId, tx, ty));
+      },
+      fpsAimAtEnemy: (enemyId: number) => {
+        const s = sim.current; if (!s) return false;
+        const e = s.enemies.find((o) => o.id === enemyId && o.hp > 0);
+        if (!e) return false;
+        const meta = ensureFpsEnemyMeta(s.fps, e as unknown as FpsSimEnemy, PLANT.x, PLANT.y);
+        const ex = e.x / 20, ez = e.y / 20;
+        const ey = e.flying ? (meta.flyY + Math.sin(s.time * 3.1 + meta.weavePhase) * 0.32) : (e.kind === "king" ? 2.4 : e.kind === "joe" ? 1.15 : Math.max(0.42, (e.r / 20) * 0.9 + 0.12));
+        const dx = ex - s.fps.player.x;
+        const dy = ey - 1.65;
+        const dz = ez - s.fps.player.z;
+        const horiz = Math.hypot(dx, dz);
+        s.fps.player.yaw = Math.atan2(-dx, -dz);
+        s.fps.player.pitch = Math.atan2(dy, Math.max(0.001, horiz));
+        s.fps.player.fireCd = 0;
+        return true;
+      },
+      fpsShoot: () => { const s = sim.current; if (!s) return { fired: false, hits: 0, kills: 0 }; s.fps.player.fireCd = 0; const r = fpsShootOnce(s); bump(); return r; },
+      fpsBuyGun: (id: GunUpgradeId) => fpsBuyGun(id),
+      fpsBuySupply: (kind: "fertilizer" | "overdrive") => fpsBuySupply(kind),
+      fpsSelectTower: (kind: string | null) => {
+        const s = sim.current; if (!s) return;
+        s.fps.build.active = !!kind;
+        s.fps.build.towerKind = kind;
+        updateFpsAimTargets(s.fps, s.towers, (k, tx, ty) => canPlaceAt(s, k as TowerId, tx, ty));
+        bump();
+      },
+      fpsPlaceTower: () => { const s = sim.current; if (!s) return false; updateFpsAimTargets(s.fps, s.towers, (k, tx, ty) => canPlaceAt(s, k as TowerId, tx, ty)); return fpsPlaceNow(s); },
+      fpsUpgradeTower: (id: number, path: 0 | 1) => {
+        const s = sim.current; const tw = s?.towers.find((t) => t.id === id);
+        if (!s || !tw) return false;
+        const ok = upgradeTower(s, tw, path); bump(); return ok;
+      },
+      fpsStep: (dt: number) => {
+        const s = sim.current; if (!s) return;
+        step(s, dt);
+        if (s.fpsMode) stepFpsFrame(s, dt);
+        bump();
+      },
       setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; s.blessOffer = null; s.mutOffer = null; applyStoryAfterWave(s); bump(); },
       synState: () => { const s = sim.current; return { on: !!s && entourageOn(s), hits: SYN_HITS, procs: SYN_PROCS }; },
       synMul: (x: number, y: number, id: number) => { const s = sim.current; const tw = s?.towers.find((t) => t.x === x && t.y === y); const e = s?.enemies.find((o) => o.id === id); return s && tw && e ? entourageMul(s, tw, e) : -1; },
@@ -6089,8 +6499,9 @@ export default function CowboyJohnsCropDefense() {
             border: `2px solid ${STRAIN_COL[st].edge}`, background: STRAIN_COL[st].bg, color: "#f3e6c8",
             display: "flex", flexDirection: "column", gap: 6,
           }}>
-            <span style={{ fontFamily: "Georgia, serif", fontSize: 20, fontWeight: 800 }}>{d.name}</span>
+            <span style={{ fontFamily: "Georgia, serif", fontSize: 20, fontWeight: 800 }}>{st === "ruderalis" ? "Ruderalis (Hybrid)" : d.name}</span>
             <span style={{ fontSize: 12, color: "#c9b48a", lineHeight: 1.3 }}>{d.tag}</span>
+            {hud.mode === "fps" && <span style={{ fontSize: 11, fontWeight: 700, color: "#9ee078", background: "rgba(20,40,16,0.55)", padding: "4px 6px", borderRadius: 7 }}>🔫 FPS: {FPS_STRAIN_PERKS[st].summary}</span>}
             <span style={{ display: "flex", alignItems: "center", gap: 6 }}><ShopIcon kind={d.tower} /><span style={{ fontSize: 12, lineHeight: 1.3 }}><b>{tw.name}</b> · ${tw.cost}<br />{tw.role.replace(/^\w+ only\. /, "")}</span></span>
             <span style={{ display: "flex", alignItems: "center", gap: 6 }}><CropIcon kind={d.crop} /><span style={{ fontSize: 12, lineHeight: 1.3 }}><b>{cr.name}</b> crop<br />{cr.desc}</span></span>
           </button>
@@ -6110,6 +6521,14 @@ export default function CowboyJohnsCropDefense() {
             {btn("Resume", () => { const s = sim.current; if (s) s.screen = "play"; bump(); }, { tone: "pri", grow: true, test: "resume" })}
             {btn("How to Play", () => { const s = sim.current; if (s && s.screen === "play") s.screen = "paused"; bump({ showingHelp: true }); }, { grow: true, test: "help-from-pause" })}
             {btn("Save code", () => bump({ saveOpen: true }), { grow: true, test: "save-from-pause" })}
+            {btn(hud.mode === "fps" ? "🎮 Mode: First-Person FPS (Switch to TD)" : "Mode: Classic TD (Switch to 🎮 FPS)", () => {
+              setModePref(hud.mode === "fps" ? "td" : "fps");
+            }, { grow: true, test: "mode-toggle-pause" })}
+            {hud.mode === "fps" && btn("🎮 Look & Controller Options", () => {
+              const s = sim.current; if (s && s.screen === "paused") s.screen = "play";
+              setFpsLookOpen(true);
+              bump();
+            }, { grow: true, test: "fps-look-pause" })}
             {btn(hud.hd ? "HD visuals: On" : "HD visuals: Off", () => {
               SETTINGS.hd = !SETTINGS.hd;
               saveSettings();
@@ -6205,6 +6624,13 @@ export default function CowboyJohnsCropDefense() {
             {btn("New Game", () => { if (hud.hasSave) bump({ confirmNew: true }); else startNew(); }, { tone: "pri", grow: true, large: true, test: "new-game" })}
             {hud.hasSave && btn(`Continue (Wave ${Math.max(1, (loadSaved()?.wave ?? 1) | 0)})`, resume, { grow: true, large: true, test: "continue" })}
           </div>
+          <div data-testid="mode-picker" style={{ background: "rgba(38,26,16,0.9)", border: `1px solid ${t.border.default}`, borderRadius: 12, padding: "8px 10px" }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: "#ffd866", marginBottom: 6, textAlign: "center" }}>🎮 Have a controller? Choose how to play:</div>
+            <div style={{ display: "flex", gap: 6 }}>
+              {btn("Classic TD", () => setModePref("td"), { tone: hud.mode === "td" ? "pri" : undefined, small: true, grow: true, test: "mode-td" })}
+              {btn("🎮 First-Person FPS", () => setModePref("fps"), { tone: hud.mode === "fps" ? "pri" : undefined, small: true, grow: true, test: "mode-fps" })}
+            </div>
+          </div>
           {btn("How to Play", () => setHud((h) => ({ ...h, screen: "help", showingHelp: true })), { grow: true, test: "how-to-play" })}
           {btn("Paste save code", () => bump({ saveOpen: true }), { grow: true, test: "paste-save" })}
           {btn("Exit", leaveNow, { tone: "danger", grow: true, test: "exit" })}
@@ -6241,7 +6667,144 @@ export default function CowboyJohnsCropDefense() {
       )}
       {hud.screen === "title" && !hud.showingHelp && titleBody}
       {(hud.screen === "help" || hud.showingHelp) && <div style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0, padding: 8 }}>{helpBody}</div>}
-      {playHud && !hud.showingHelp && (
+      {playHud && !hud.showingHelp && hud.mode === "fps" && (() => {
+        const s = sim.current;
+        const perks = getCombinedStrainPerks(s?.strain ?? null, s?.mut ?? null);
+        const disc = perks.towerDiscount;
+        const unlocked = towersFor(s?.strain ?? null, s?.mut ?? null);
+        const towerOptions: FpsTowerOption[] = unlocked.map((d) => ({
+          id: d.id,
+          name: d.name,
+          short: d.short,
+          cost: Math.round(d.cost * (1 - disc)),
+          role: d.role,
+          color: d.color,
+          free: !!s && isFreeStarter(s, d.id),
+        }));
+        const toPlacedInfo = (tw: Tower): FpsPlacedTowerInfo => {
+          const def = TDEF[tw.kind];
+          const nA = tw.a < 4 ? def.paths[0][tw.a] : null;
+          const nB = tw.b < 4 ? def.paths[1][tw.b] : null;
+          const costA = nA ? Math.round(nA.cost * (1 - disc)) : 0;
+          const costB = nB ? Math.round(nB.cost * (1 - disc)) : 0;
+          return {
+            id: tw.id, kind: tw.kind, name: def.name, a: tw.a, b: tw.b, tgt: tw.tgt, spent: tw.spent,
+            nextA: nA ? { name: nA.name, desc: nA.desc, cost: costA } : null,
+            nextB: nB ? { name: nB.name, desc: nB.desc, cost: costB } : null,
+            canA: !!nA && canUpgrade(tw, 0) && ((s?.bc.tier ?? 0) > 0 || (s?.cash ?? 0) >= costA),
+            canB: !!nB && canUpgrade(tw, 1) && ((s?.bc.tier ?? 0) > 0 || (s?.cash ?? 0) >= costB),
+          };
+        };
+        const placedTowers = (s?.towers ?? []).map(toPlacedInfo);
+        const lookedTower = s?.fps.build.lookedTowerId != null ? placedTowers.find((pt) => pt.id === s.fps.build.lookedTowerId) ?? null : null;
+        const inspectTower = fpsInspectId != null ? placedTowers.find((pt) => pt.id === fpsInspectId) ?? null : null;
+        return (
+          <div style={{ flex: 1, position: "relative", minHeight: 0, overflow: "hidden", borderRadius: 12, border: `1px solid ${t.border.default}`, background: "#23351d" }}>
+            <canvas
+              ref={fpsCanvasRef}
+              data-testid="fps-canvas"
+              style={{ width: "100%", height: "100%", display: "block", touchAction: "none" }}
+              onPointerDown={(e) => {
+                if (fpsShopOpen || fpsLookOpen || fpsInspectId !== null) return;
+                if (e.pointerType === "mouse" && e.button === 0) {
+                  if (document.pointerLockElement === e.currentTarget) {
+                    fpsInputRef.current.mouseShoot = true;
+                  } else {
+                    fpsInputRef.current.dragId = e.pointerId;
+                    fpsInputRef.current.lastX = e.clientX;
+                    fpsInputRef.current.lastY = e.clientY;
+                    try { e.currentTarget.requestPointerLock?.(); } catch { /* ignore */ }
+                  }
+                } else if (e.pointerType === "mouse" && e.button === 2) {
+                  fpsInputRef.current.mouseAim = true;
+                } else {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  fpsInputRef.current.dragId = e.pointerId;
+                  fpsInputRef.current.lastX = e.clientX;
+                  fpsInputRef.current.lastY = e.clientY;
+                }
+              }}
+              onPointerMove={(e) => {
+                if (fpsInputRef.current.dragId === e.pointerId) {
+                  fpsInputRef.current.mouseDx += (e.clientX - fpsInputRef.current.lastX) * 1.4;
+                  fpsInputRef.current.mouseDy += (e.clientY - fpsInputRef.current.lastY) * 1.4;
+                  fpsInputRef.current.lastX = e.clientX;
+                  fpsInputRef.current.lastY = e.clientY;
+                }
+              }}
+              onPointerUp={(e) => {
+                if (e.pointerType === "mouse" && e.button === 0) fpsInputRef.current.mouseShoot = false;
+                if (e.pointerType === "mouse" && e.button === 2) fpsInputRef.current.mouseAim = false;
+                if (fpsInputRef.current.dragId === e.pointerId) fpsInputRef.current.dragId = -1;
+              }}
+              onPointerCancel={() => { fpsInputRef.current.dragId = -1; fpsInputRef.current.mouseShoot = false; }}
+              onContextMenu={(e) => e.preventDefault()}
+            />
+            {s && (
+              <FpsHud
+                wave={s.wave}
+                waving={s.waving}
+                cash={s.cash}
+                lives={s.lives}
+                maxLives={s.maxLives}
+                enemies={s.enemies.length}
+                strainName={s.strain ? (s.strain === "ruderalis" ? "Ruderalis (Hybrid)" : STRAINS[s.strain].name) : null}
+                perks={perks}
+                gun={s.fps.gun}
+                overdriveT={s.fps.player.overdriveT}
+                hitMarkerT={s.fps.player.hitMarkerT}
+                hitCrit={s.fps.player.hitCrit}
+                aiming={s.fps.player.aiming}
+                padConnected={s.fps.padConnected}
+                hintText={s.fps.hintT > 0 ? s.fps.hintText : ""}
+                buildActive={s.fps.build.active}
+                buildKind={s.fps.build.towerKind}
+                buildValid={s.fps.build.valid}
+                lookedTower={lookedTower}
+                towerOptions={towerOptions}
+                placedTowers={placedTowers}
+                lookSettings={hud.look}
+                shopOpen={fpsShopOpen}
+                lookOpen={fpsLookOpen}
+                inspectTower={inspectTower}
+                onSetShopOpen={setFpsShopOpen}
+                onSetLookOpen={setFpsLookOpen}
+                onSetInspectTowerId={setFpsInspectId}
+                onUpdateLook={updateLookPref}
+                onResetLook={resetLookPref}
+                onBuyGunUpgrade={fpsBuyGun}
+                onBuyFertilizer={() => fpsBuySupply("fertilizer")}
+                onBuyOverdrive={() => fpsBuySupply("overdrive")}
+                onSelectTowerToPlace={(kind) => {
+                  s.fps.build.active = !!kind;
+                  s.fps.build.towerKind = kind;
+                  bump();
+                }}
+                onConfirmPlace={() => fpsPlaceNow(s)}
+                onUpgradeTower={(id, p) => {
+                  const tw = s.towers.find((x) => x.id === id);
+                  if (tw && upgradeTower(s, tw, p)) bump();
+                }}
+                onCycleTowerTarget={(id) => {
+                  const tw = s.towers.find((x) => x.id === id);
+                  if (tw) { tw.tgt = TARGETS[(TARGETS.indexOf(tw.tgt) + 1) % TARGETS.length]; persist(s); bump(); }
+                }}
+                onSellTower={(id) => {
+                  const tw = s.towers.find((x) => x.id === id);
+                  if (tw) { sellTower(s, tw); bump(); }
+                }}
+                onStartWave={() => { startWave(s); bump(); }}
+                onPause={() => { s.screen = "paused"; bump(); }}
+                onTouchMove={(mx, my) => { fpsInputRef.current.touchMoveX = mx; fpsInputRef.current.touchMoveY = my; }}
+                onTouchFire={(f) => { fpsInputRef.current.touchFire = f; }}
+              />
+            )}
+            {blessCard}
+            {mutCard}
+          </div>
+        );
+      })()}
+      {playHud && !hud.showingHelp && hud.mode !== "fps" && (
         <div style={{ flex: 1, display: "flex", flexDirection: land ? "row" : "column", minHeight: 0, gap: 8 }}>
           <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 }}>
             {topBar}
