@@ -4,7 +4,7 @@ import { DEFAULT_FPS_LOOK, FPS_SHOP_TIERS, FPS_STRAIN_PERKS, FPS_WEAPON_MAP, FPS
 import type { FpsGunState, FpsLookSettings, FpsPowerupKind, FpsWeaponId, GameMode, GunUpgradeId } from "./fps/fpsTypes";
 import { FpsGamepadPoller } from "./fps/fpsGamepad";
 import type { VirtualGamepadOverride } from "./fps/fpsGamepad";
-import { createFpsState, ensureFpsEnemyMeta, FIELD_D as FPS_FIELD_D, FIELD_W as FPS_FIELD_W, fireFpsGun, FPS_BARN, FPS_BURROWS, FPS_OFF_X, FPS_OFF_Z, FPS_PROPS, FPS_SIM_BOUNDS, fpsSpawnGapMul, fpsWaveLeadIn, getCombinedStrainPerks, getWallTierDef, gunUpgradeCost, isGunUpgradeLockedByShopTier, maybeDropPowerup, performFpsMelee, placeFpsWall, simToFpsX, simToFpsZ, spawnFpsPowerup, stepFpsEnemyBehavior, stepFpsPowerups, stepFpsProjectiles, stepPlayerMovementAndLook, updateFpsAimTargets } from "./fps/fpsEngine";
+import { createFpsState, ensureFpsEnemyMeta, FIELD_D as FPS_FIELD_D, FIELD_W as FPS_FIELD_W, fireFpsGun, FPS_BARN, FPS_BURROWS, FPS_OFF_X, FPS_OFF_Z, FPS_PROPS, FPS_SIM_BOUNDS, fpsSpawnGapMul, fpsWaveLeadIn, FPS_PLANT_SIM, updateFpsBurrowAlerts, fpsPowerupDropChance, getCombinedStrainPerks, getWallTierDef, gunUpgradeCost, isGunUpgradeLockedByShopTier, maybeDropPowerup, performFpsMelee, placeFpsWall, simToFpsX, simToFpsZ, spawnFpsPowerup, stepFpsEnemyBehavior, stepFpsPowerups, stepFpsProjectiles, stepPlayerMovementAndLook, updateFpsAimTargets } from "./fps/fpsEngine";
 import type { FpsSimEnemy, FpsState } from "./fps/fpsEngine";
 import { FpsWorldRenderer } from "./fps/fpsRenderer";
 import { FpsHud } from "./fps/fpsHud";
@@ -418,7 +418,7 @@ function canPlaceAt(s: Sim, kind: TowerId, x: number, y: number, ignoreId?: numb
   if (s.fpsMode) {
     if (inBarn(x, y)) return false;
     if (dist(x, y, POND.x, POND.y) < POND.r - 4) return false;
-    if (dist(x, y, PLANT.x, PLANT.y) < 58) return false;
+    if (dist(x, y, FPS_PLANT_SIM.x, FPS_PLANT_SIM.y) < 58) return false;
   } else if (def.onPath) {
     if (np.d > PATH_W * 0.42) return false;
     if (blockedLand(x, y) && dist(x, y, PLANT.x, PLANT.y) >= 62) {
@@ -4008,6 +4008,7 @@ function spawnEnemy(s: Sim, kind: EnemyId, dist0 = 0): Enemy {
   };
   posEnemy(e);
   s.enemies.push(e);
+  if (s.fpsMode) ensureFpsEnemyMeta(s.fps, e as unknown as FpsSimEnemy, FPS_PLANT_SIM.x, FPS_PLANT_SIM.y);
   if (s.seen.indexOf(kind) < 0) s.seen.push(kind);
   return e;
 }
@@ -4519,8 +4520,8 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
       spd,
       dt,
       s.time,
-      PLANT.x,
-      PLANT.y,
+      FPS_PLANT_SIM.x,
+      FPS_PLANT_SIM.y,
       () => { s.cash = Math.max(0, s.cash - 35); },
     );
     if (outcome === "leak") { leakEnemy(s, e); return; }
@@ -5899,7 +5900,14 @@ export default function CowboyJohnsCropDefense() {
             }
             const r = fcv.getBoundingClientRect();
             fpsRendererRef.current.resize(Math.max(1, Math.floor(r.width)), Math.max(1, Math.floor(r.height)));
-            const towerColors: Record<string, string> = {};
+            updateFpsBurrowAlerts(s.fps, {
+            waving: s.waving,
+            waveT: s.waveT,
+            wave: s.wave,
+            spawnQ: s.spawnQ,
+            previewCount: !s.waving && s.strain ? Math.min(4, waveGroups(s.wave).reduce((n, g) => n + g.n, 0)) : 0,
+          });
+          const towerColors: Record<string, string> = {};
             for (const d of TOWERS) towerColors[d.id] = d.color;
             fpsRendererRef.current.render({
               fps: s.fps,
@@ -6318,6 +6326,8 @@ export default function CowboyJohnsCropDefense() {
       fpsMelee: () => { swung: boolean; hits: number; kills: number; damage: number };
       fpsJump: () => void;
       fpsSpawnPowerup: (x: number, z: number, kind?: FpsPowerupKind) => void;
+      fpsPowerupDropChance: (kind: string, boss?: boolean) => number;
+      fpsPlant: () => { sim: { x: number; y: number } };
       fpsBuySupply: (kind: "fertilizer" | "overdrive" | "medkit") => boolean;
       fpsSelectTower: (kind: string | null) => void;
       fpsPlaceTower: () => boolean;
@@ -6394,7 +6404,11 @@ export default function CowboyJohnsCropDefense() {
           nearShop: p.nearShop,
           barn: { ...FPS_BARN },
           props: FPS_PROPS.map((pr) => ({ ...pr })),
-          burrows: FPS_BURROWS.map((b, i) => ({ ...b, pulse: s.fps.burrowPulse[i] ?? 0 })),
+          burrows: FPS_BURROWS.map((b, i) => ({ ...b, pulse: s.fps.burrowPulse[i] ?? 0, beacon: s.fps.burrowBeacon[i] ?? 0, upcoming: !!s.fps.burrowUpcoming[i], activeT: s.fps.burrowActiveT[i] ?? 0 })),
+          spawnCallout: s.fps.spawnCalloutT > 0 ? s.fps.spawnCallout : "",
+          spawnSerial: s.fps.spawnSerial,
+          aimLockId: s.fps.aimLockId,
+          plant: { x: FPS_PLANT_SIM.x, y: FPS_PLANT_SIM.y },
           walls: s.fps.walls.map((w) => ({ id: w.id, x: w.x, z: w.z, hp: w.hp, maxHp: w.maxHp, tier: w.tier })),
           projectiles: s.fps.projectiles.length,
           powerups: s.fps.powerups.map((pu) => ({ id: pu.id, kind: pu.kind, x: pu.x, z: pu.z })),
@@ -6420,7 +6434,7 @@ export default function CowboyJohnsCropDefense() {
         const s = sim.current; if (!s) return false;
         const e = s.enemies.find((o) => o.id === enemyId && o.hp > 0);
         if (!e) return false;
-        const meta = ensureFpsEnemyMeta(s.fps, e as unknown as FpsSimEnemy, PLANT.x, PLANT.y);
+        const meta = ensureFpsEnemyMeta(s.fps, e as unknown as FpsSimEnemy, FPS_PLANT_SIM.x, FPS_PLANT_SIM.y);
         const ex = simToFpsX(e.x), ez = simToFpsZ(e.y);
         const ey = e.flying ? (meta.flyY + Math.sin(s.time * 3.1 + meta.weavePhase) * 0.32) : (e.kind === "king" ? 2.4 : e.kind === "joe" ? 1.15 : Math.max(0.42, (e.r / 20) * 0.9 + 0.12));
         const dx = ex - s.fps.player.x;
@@ -6438,6 +6452,8 @@ export default function CowboyJohnsCropDefense() {
       fpsUpgradeShop: () => fpsUpgradeShopTier(),
       fpsMelee: () => { const s = sim.current; if (!s) return { swung: false, hits: 0, kills: 0, damage: 0 }; s.fps.player.meleeCd = 0; const r = fpsMeleeOnce(s); bump(); return r; },
       fpsJump: () => { fpsInputRef.current.jumpQueued = true; },
+      fpsPowerupDropChance: (kind: string, boss = false) => fpsPowerupDropChance(kind, boss),
+      fpsPlant: () => ({ sim: { ...FPS_PLANT_SIM } }),
       fpsSpawnPowerup: (x: number, z: number, kind?: FpsPowerupKind) => { const s = sim.current; if (s) { spawnFpsPowerup(s.fps, x, z, kind); bump(); } },
       fpsBuySupply: (kind: "fertilizer" | "overdrive" | "medkit") => fpsBuySupply(kind),
       fpsSelectTower: (kind: string | null) => {
@@ -7106,6 +7122,12 @@ export default function CowboyJohnsCropDefense() {
                 cash={s.cash}
                 lives={s.lives}
                 maxLives={s.maxLives}
+                aimAssistLocked={SETTINGS.look.aimAssist && s.fps.aimLockId !== null}
+                spawnCallout={s.fps.spawnCalloutT > 0 ? s.fps.spawnCallout : ""}
+                spawnCues={FPS_BURROWS.map((b, i) => ({ idx: i, x: b.x, z: b.z, beacon: s.fps.burrowBeacon[i] ?? 0, spawning: (s.fps.burrowActiveT[i] ?? 0) > 0 })).filter((c) => c.beacon > 0.15)}
+                playerX={s.fps.player.x}
+                playerZ={s.fps.player.z}
+                playerYaw={s.fps.player.yaw}
                 playerHp={s.fps.player.hp}
                 playerMaxHp={s.fps.player.maxHp}
                 playerHurtT={s.fps.player.hurtT}

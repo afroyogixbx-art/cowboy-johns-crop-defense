@@ -44,7 +44,10 @@ export const FPS_SIM_BOUNDS = {
 export const FPS_PEST_SCALE = 1.35;
 export const EYE_HEIGHT = 1.65;
 export const PLAYER_RADIUS = 0.48;
-export const PLANT_3D = { x: simToFpsX(958), z: simToFpsZ(408) };
+/** FPS-only hemp plant sim position: shifted 7 m east (further back from the incoming bugs/burrows). Classic TD keeps PLANT at (958, 408). */
+export const FPS_PLANT_BACK_M = 7;
+export const FPS_PLANT_SIM = { x: 958 + FPS_PLANT_BACK_M * WORLD_SCALE, y: 408 };
+export const PLANT_3D = { x: simToFpsX(FPS_PLANT_SIM.x), z: simToFpsZ(FPS_PLANT_SIM.y) };
 
 /**
  * Walk-in Barn / "Cowboy John Shop" placed BEHIND the hemp plant (east of PLANT_3D),
@@ -102,6 +105,9 @@ export interface FpsBurrowDef {
   z: number;
   angle: number; // direction facing toward the plant
 }
+
+/** Compass-style names for spawn callouts (world -Z is north, +Z is south). */
+export const FPS_BURROW_NAMES = ["West Burrow", "North-West Burrow", "South-West Burrow", "North Burrow", "South Burrow", "Far South Burrow"];
 
 function makeBurrow(id: number, x: number, z: number): FpsBurrowDef {
   return { id, x, z, angle: Math.atan2(PLANT_3D.x - x, PLANT_3D.z - z) };
@@ -275,6 +281,19 @@ export interface FpsState {
   projectiles: FpsEnemyProjectile[];
   powerups: FpsPowerup[];
   burrowPulse: number[];
+  /** Seconds of "recently spawned" beacon hold per burrow. */
+  burrowActiveT: number[];
+  /** Smoothed beacon intensity 0..1 per burrow (recent spawn or upcoming spawns). */
+  burrowBeacon: number[];
+  /** True while this burrow has queued spawns coming soon. */
+  burrowUpcoming: boolean[];
+  /** Number of FPS enemies that have emerged so far (drives deterministic burrow choice). */
+  spawnSerial: number;
+  waveBurrowBase: number;
+  spawnCallout: string;
+  spawnCalloutT: number;
+  spawnCalloutKey: string;
+  aimLockId: number | null;
   nextWallId: number;
   nextProjId: number;
   nextPowerupId: number;
@@ -344,6 +363,15 @@ export function createFpsState(gun?: Partial<FpsGunState>): FpsState {
     projectiles: [],
     powerups: [],
     burrowPulse: FPS_BURROWS.map(() => 0),
+    burrowActiveT: FPS_BURROWS.map(() => 0),
+    burrowBeacon: FPS_BURROWS.map(() => 0),
+    burrowUpcoming: FPS_BURROWS.map(() => false),
+    spawnSerial: 0,
+    waveBurrowBase: 0,
+    spawnCallout: "",
+    spawnCalloutT: 0,
+    spawnCalloutKey: "",
+    aimLockId: null,
     nextWallId: 1,
     nextProjId: 1,
     nextPowerupId: 1,
@@ -584,54 +612,94 @@ export function resolvePlayerCollision(
   return supportY;
 }
 
+/** Shortest signed angle, robust for any accumulated yaw (no modulo sign pitfalls). */
+export function wrapAngle(a: number): number {
+  return Math.atan2(Math.sin(a), Math.cos(a));
+}
+
+const AA_ACQUIRE_RAD = 0.105;  // ~6 deg: must aim close to single in on an enemy
+const AA_RELEASE_RAD = 0.21;   // ~12 deg: sticky lock held until you steer this far away
+const AA_MAX_DIST = 60;
+
+interface AimCand { id: number; dyaw: number; dpitch: number; ang: number; dist: number }
+
+function aimCandidate(fps: FpsState, e: FpsSimEnemy, time: number): AimCand | null {
+  if (e.hp <= 0) return null;
+  if (e.camo && fps.gun.scope < 1) return null;
+  const p = fps.player;
+  const meta = fps.enemyMeta.get(e.id);
+  const ex = simToFpsX(e.x);
+  const ey = getEnemy3DHeight(e, meta, time);
+  const ez = simToFpsZ(e.y);
+  const dx = ex - p.x, dy = ey - (EYE_HEIGHT + p.y), dz = ez - p.z;
+  const dist = Math.hypot(dx, dy, dz);
+  if (dist < 1.0 || dist > AA_MAX_DIST) return null;
+  const horiz = Math.hypot(dx, dz);
+  const desiredYaw = Math.atan2(-dx, -dz);
+  const desiredPitch = Math.atan2(dy, Math.max(0.001, horiz));
+  const dyaw = wrapAngle(desiredYaw - p.yaw);
+  const dpitch = desiredPitch - p.pitch;
+  // Angular separation from the crosshair direction
+  const fwd = cameraForward(p.yaw, p.pitch);
+  const cos = clampNum((dx * fwd.x + dy * fwd.y + dz * fwd.z) / dist, -1, 1);
+  return { id: e.id, dyaw, dpitch, ang: Math.acos(cos), dist };
+}
+
 /**
- * Mild aim assist: when enabled and an enemy is near the crosshair (within ~7.5 deg),
- * gently slows reticle sweep and applies a subtle soft pull toward the target.
+ * Aim assist with a sticky single-target lock:
+ * - Acquires the one enemy closest to the crosshair inside a small acquire cone.
+ * - Keeps that same enemy until it dies, leaves range, or the crosshair is steered beyond the wider release cone
+ *   (hysteresis prevents hopping between nearby bugs).
+ * - Applies a critically-damped, frame-rate independent pull that never overshoots, and backs off while the
+ *   player is deliberately turning away from the locked enemy.
  */
 function computeAimAssist(
   fps: FpsState,
   enemies: FpsSimEnemy[] | undefined,
   time: number,
-  activeInput: boolean,
+  dt: number,
+  lookYawVel: number,
 ): { slowMul: number; pullYaw: number; pullPitch: number } {
-  if (!enemies || enemies.length === 0) return { slowMul: 1, pullYaw: 0, pullPitch: 0 };
+  const none = { slowMul: 1, pullYaw: 0, pullPitch: 0 };
   const p = fps.player;
-  const eyeY = EYE_HEIGHT + p.y;
-  const fwd = cameraForward(p.yaw, p.pitch);
-  const coneCos = Math.cos(0.13); // ~7.4 degrees
+  if (!enemies || enemies.length === 0) { fps.aimLockId = null; return none; }
 
-  let bestCos = coneCos;
-  let bestTarget: { dx: number; dy: number; dz: number; dist: number } | null = null;
-
-  for (const e of enemies) {
-    if (e.hp <= 0) continue;
-    if (e.camo && fps.gun.scope < 1) continue;
-    const meta = fps.enemyMeta.get(e.id);
-    const ex = simToFpsX(e.x);
-    const ey = getEnemy3DHeight(e, meta, time);
-    const ez = simToFpsZ(e.y);
-    const dx = ex - p.x, dy = ey - eyeY, dz = ez - p.z;
-    const dist = Math.hypot(dx, dy, dz);
-    if (dist < 1.2 || dist > 56) continue;
-    const cos = (dx * fwd.x + dy * fwd.y + dz * fwd.z) / dist;
-    if (cos > bestCos) {
-      bestCos = cos;
-      bestTarget = { dx, dy, dz, dist };
-    }
+  let locked: AimCand | null = null;
+  if (fps.aimLockId !== null) {
+    const e = enemies.find((o) => o.id === fps.aimLockId);
+    const c = e ? aimCandidate(fps, e, time) : null;
+    if (c && c.ang <= AA_RELEASE_RAD) locked = c;
   }
+  if (!locked) {
+    let best: AimCand | null = null;
+    for (const e of enemies) {
+      const c = aimCandidate(fps, e, time);
+      if (c && c.ang <= AA_ACQUIRE_RAD && (!best || c.ang < best.ang)) best = c;
+    }
+    locked = best;
+  }
+  fps.aimLockId = locked ? locked.id : null;
+  if (!locked) return none;
 
-  if (!bestTarget) return { slowMul: 1, pullYaw: 0, pullPitch: 0 };
-  const desiredYaw = Math.atan2(-bestTarget.dx, -bestTarget.dz);
-  const desiredPitch = Math.asin(clampNum(bestTarget.dy / bestTarget.dist, -0.95, 0.95));
-  const dyaw = ((desiredYaw - p.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
-  const dpitch = desiredPitch - p.pitch;
+  // 0 at the edge of the release cone -> 1 when centred
+  const closeness = clampNum(1 - locked.ang / AA_RELEASE_RAD, 0, 1);
+  const omega = (p.aiming ? 7.0 : 4.6) * (0.45 + 0.55 * closeness);
+  // Critically damped-style exponential approach; fraction < 1 so it never overshoots or oscillates
+  let frac = 1 - Math.exp(-omega * dt);
 
-  // Mild slowdown while crossing target; gentle pull only while aiming or turning
-  const strength = activeInput || p.aiming ? (p.aiming ? 2.4 : 1.5) : 0.45;
+  // Yield when the player deliberately turns away from the locked enemy
+  const errYaw = locked.dyaw;
+  if (Math.abs(lookYawVel) > 0.05 && Math.abs(errYaw) > 0.004 && Math.sign(lookYawVel) !== Math.sign(errYaw)) {
+    const away = clampNum(Math.abs(lookYawVel) / 1.6, 0, 1);
+    frac *= 1 - 0.85 * away;
+  }
+  const maxStep = 1.4 * dt; // hard cap on pull speed (rad/s) keeps it gentle
+  const pullYaw = clampNum(errYaw * frac, -maxStep, maxStep);
+  const pullPitch = clampNum(locked.dpitch * frac, -maxStep, maxStep);
   return {
-    slowMul: 0.74,
-    pullYaw: clampNum(dyaw * strength, -1.6, 1.6),
-    pullPitch: clampNum(dpitch * strength, -1.1, 1.1),
+    slowMul: 1 - 0.2 * closeness,
+    pullYaw,
+    pullPitch,
   };
 }
 
@@ -695,15 +763,18 @@ export function stepPlayerMovementAndLook(
   const target = computeLookTargetVel(stickX, stickY, lookSettings, p.aiming);
 
   const activeLookInput = Math.abs(stickX) > 0.02 || Math.abs(stickY) > 0.02 || Math.abs(input.mouseDx) > 0.2 || Math.abs(input.mouseDy) > 0.2;
+  void activeLookInput;
   const assist = lookSettings.aimAssist
-    ? computeAimAssist(fps, world?.enemies, world?.time ?? 0, activeLookInput)
+    ? computeAimAssist(fps, world?.enemies, world?.time ?? 0, dt, p.smoothYawVel + (-input.mouseDx * 0.0032 * lookSettings.sensX) / Math.max(dt, 1e-3))
     : { slowMul: 1, pullYaw: 0, pullPitch: 0 };
+  if (!lookSettings.aimAssist) fps.aimLockId = null;
 
   p.smoothYawVel = smoothLookVelocity(p.smoothYawVel, target.yawVel * assist.slowMul, lookSettings.smoothing, dt);
   p.smoothPitchVel = smoothLookVelocity(p.smoothPitchVel, target.pitchVel * assist.slowMul, lookSettings.smoothing, dt);
 
-  p.yaw += (p.smoothYawVel + assist.pullYaw) * dt;
-  p.pitch += (p.smoothPitchVel + assist.pullPitch) * dt;
+  // assist.pullYaw/pullPitch are per-frame angle deltas (already scaled by dt, capped, never overshooting)
+  p.yaw += p.smoothYawVel * dt + assist.pullYaw;
+  p.pitch += p.smoothPitchVel * dt + assist.pullPitch;
 
   // Mouse / touch-drag look
   const mouseScale = 0.0032 * (p.aiming ? 0.55 : 1.0) * assist.slowMul;
@@ -736,7 +807,11 @@ export function stepPlayerMovementAndLook(
   // Decay burrow pulses
   for (let i = 0; i < fps.burrowPulse.length; i++) {
     if (fps.burrowPulse[i] > 0) fps.burrowPulse[i] = Math.max(0, fps.burrowPulse[i] - dt * 1.4);
+    if (fps.burrowActiveT[i] > 0) fps.burrowActiveT[i] = Math.max(0, fps.burrowActiveT[i] - dt);
+    const target = fps.burrowActiveT[i] > 0 ? 1 : fps.burrowUpcoming[i] ? 0.8 : 0;
+    fps.burrowBeacon[i] += (target - fps.burrowBeacon[i]) * Math.min(1, dt * 4);
   }
+  if (fps.spawnCalloutT > 0) fps.spawnCalloutT = Math.max(0, fps.spawnCalloutT - dt);
 
   // Decay wall hit flash
   for (const w of fps.walls) {
@@ -1117,7 +1192,9 @@ export function ensureFpsEnemyMeta(
   let meta = fps.enemyMeta.get(e.id);
   if (meta) return meta;
 
-  const burrowIdx = Math.abs(e.id * 7 + (e.kind.charCodeAt(0) || 0)) % FPS_BURROWS.length;
+  // Each wave uses a pair of burrows (advances by 2 per wave) so spawn cues point at 1-2 clear spots
+  const burrowIdx = (fps.waveBurrowBase + (fps.spawnSerial % 2)) % FPS_BURROWS.length;
+  fps.spawnSerial += 1;
   const burrow = FPS_BURROWS[burrowIdx];
   const jitterX = (Math.sin(e.id * 3.17) * 1.4);
   const jitterZ = (Math.cos(e.id * 2.31) * 1.4);
@@ -1127,6 +1204,7 @@ export function ensureFpsEnemyMeta(
   e.x = sx;
   e.y = sy;
   fps.burrowPulse[burrowIdx] = 1.0;
+  fps.burrowActiveT[burrowIdx] = 5.0;
 
   const flyY = e.flying ? 2.5 + ((e.id * 17) % 10) * 0.14 : 0;
   meta = {
@@ -1424,8 +1502,17 @@ export function spawnFpsPowerup(fps: FpsState, x: number, z: number, kind?: FpsP
   return pu;
 }
 
+/** FPS power-up drop chance: rare on small/regular bugs, higher on elites, guaranteed on bosses. */
+export function fpsPowerupDropChance(kind: string, boss = false): number {
+  if (boss || kind === "king" || kind === "joe") return 1.0;
+  if (kind === "queen") return 0.6;
+  if (kind === "beetle") return 0.25;
+  if (kind === "caterpillar" || kind === "locust" || kind === "mildew") return 0.07;
+  return 0.025; // mite, aphid, inchworm, gnat and other small pests
+}
+
 export function maybeDropPowerup(fps: FpsState, e: FpsSimEnemy): void {
-  const chance = e.boss ? 1.0 : e.kind === "beetle" || e.kind === "queen" ? 0.45 : 0.20;
+  const chance = fpsPowerupDropChance(e.kind, e.boss);
   if (Math.random() <= chance) {
     spawnFpsPowerup(fps, simToFpsX(e.x), simToFpsZ(e.y));
   }
@@ -1457,5 +1544,39 @@ export function stepFpsPowerups(
       continue;
     }
     if (pu.t >= pu.max) fps.powerups.splice(i, 1);
+  }
+}
+
+/**
+ * Update which burrows are "upcoming" (queued spawns arriving soon) and the spawn callout text.
+ * Burrow choice is spawnSerial % 6, so queued spawn k will emerge from burrow (spawnSerial + k) % 6.
+ */
+export function updateFpsBurrowAlerts(
+  fps: FpsState,
+  info: { waving: boolean; waveT: number; wave: number; spawnQ: { at: number; kind: string }[]; previewCount: number },
+): void {
+  fps.waveBurrowBase = ((Math.max(1, info.wave) - 1) * 2) % FPS_BURROWS.length;
+  const up = FPS_BURROWS.map(() => false);
+  if (info.waving) {
+    for (let k = 0; k < info.spawnQ.length; k++) {
+      if (info.spawnQ[k].at - info.waveT <= 7.0) up[(fps.waveBurrowBase + ((fps.spawnSerial + k) % 2)) % FPS_BURROWS.length] = true;
+    }
+  } else {
+    for (let k = 0; k < Math.min(2, info.previewCount); k++) up[(fps.waveBurrowBase + k) % FPS_BURROWS.length] = true;
+  }
+  fps.burrowUpcoming = up;
+  const active: number[] = [];
+  for (let i = 0; i < FPS_BURROWS.length; i++) if (up[i] || fps.burrowActiveT[i] > 0) active.push(i);
+  const anySpawnedNow = active.some((i) => fps.burrowActiveT[i] > 0);
+  const key = active.join(",") + "|" + (anySpawnedNow || info.waving ? "e" : "w");
+  if (active.length === 0) {
+    fps.spawnCalloutKey = "";
+  } else if (key !== fps.spawnCalloutKey) {
+    fps.spawnCalloutKey = key;
+    const names = active.map((i) => FPS_BURROW_NAMES[i] ?? "Burrow");
+    const list = names.length === 1 ? names[0] : names.slice(0, -1).join(", ") + " & " + names[names.length - 1];
+    const anySpawned = active.some((i) => fps.burrowActiveT[i] > 0);
+    fps.spawnCallout = (anySpawned || info.waving ? "Bugs emerging from " : "Bugs will emerge from ") + list + "!";
+    fps.spawnCalloutT = 6.0;
   }
 }

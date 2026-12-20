@@ -42,7 +42,23 @@ export interface FpsPlacedTowerInfo {
   canB?: boolean;
 }
 
+export interface FpsSpawnCue {
+  idx: number;
+  x: number;
+  z: number;
+  beacon: number;
+  spawning: boolean;
+}
+
+const BURROW_NAMES = ["West Burrow", "North-West Burrow", "South-West Burrow", "North Burrow", "South Burrow", "Far South Burrow"];
+
 export interface FpsHudProps {
+  aimAssistLocked?: boolean;
+  spawnCallout?: string;
+  spawnCues?: FpsSpawnCue[];
+  playerX?: number;
+  playerZ?: number;
+  playerYaw?: number;
   wave: number;
   waving: boolean;
   cash: number;
@@ -274,17 +290,58 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
 
       {/* Crosshair */}
       {!props.shopOpen && !props.lookOpen && !props.inspectTower && (
-        <div data-testid="fps-crosshair" style={{
+        <div data-testid="fps-crosshair" data-locked={props.aimAssistLocked ? "1" : "0"} style={{
           position: "fixed", left: "50%", top: "50%", transform: "translate(-50%,-50%)",
-          width: props.aiming ? 18 : 26, height: props.aiming ? 18 : 26,
+          width: props.aimAssistLocked ? (props.aiming ? 14 : 20) : (props.aiming ? 18 : 26), height: props.aimAssistLocked ? (props.aiming ? 14 : 20) : (props.aiming ? 18 : 26),
           borderRadius: "50%",
-          border: "2px solid " + (props.hitMarkerT > 0 ? (props.hitCrit ? "#ffd838" : "#ff6850") : "rgba(255,248,220,0.85)"),
+          border: "2px solid " + (props.hitMarkerT > 0 ? (props.hitCrit ? "#ffd838" : "#ff6850") : props.aimAssistLocked ? "#ffb347" : "rgba(255,248,220,0.85)"),
           boxShadow: "0 0 6px rgba(0,0,0,0.5)",
           transition: "width 80ms, height 80ms",
         }}>
           <div style={{ position: "absolute", left: "50%", top: "50%", width: 4, height: 4, borderRadius: "50%", background: props.hitMarkerT > 0 ? "#ffd838" : "#fff", transform: "translate(-50%,-50%)" }} />
         </div>
       )}
+
+      {/* Spawn burrow callout */}
+      {props.spawnCallout && !props.shopOpen && !props.lookOpen && (
+        <div data-testid="fps-spawn-callout" style={{ position: "fixed", left: "50%", top: 118, transform: "translateX(-50%)", background: "rgba(70,22,10,0.88)", color: "#ffd08a", padding: "5px 14px", borderRadius: 10, fontSize: 13, fontWeight: 800, border: "1px solid rgba(255,140,60,0.75)", boxShadow: "0 0 14px rgba(255,110,30,0.45)", whiteSpace: "nowrap" }}>
+          ⚠ {props.spawnCallout}
+        </div>
+      )}
+
+      {/* Screen-edge directional markers toward active/upcoming spawn burrows */}
+      {!props.shopOpen && !props.lookOpen && (props.spawnCues ?? []).map((c, ci) => {
+        const px = props.playerX ?? 0, pz = props.playerZ ?? 0, yaw = props.playerYaw ?? 0;
+        const dx = c.x - px, dz = c.z - pz;
+        const targetYaw = Math.atan2(-dx, -dz);
+        const rel = Math.atan2(Math.sin(targetYaw - yaw), Math.cos(targetYaw - yaw)); // + = target is to the left? see below
+        // Increasing yaw turns the view left, so a positive rel means the burrow is left of the view.
+        const ahead = Math.cos(rel);
+        const side = -Math.sin(rel); // + = right on screen
+        const dist = Math.hypot(dx, dz);
+        let leftPct: number, topPct: number, rot: number;
+        if (ahead > 0.55) {
+          // In front: small marker floating above centre toward the burrow side
+          leftPct = 50 + side * 22;
+          topPct = 27 + ci * 5;
+          rot = Math.atan2(side, -1) * 180 / Math.PI;
+        } else {
+          // Off to the side / behind: clamp to screen edge
+          const ang = Math.atan2(side, Math.max(-1, ahead) * 0.6 - (ahead <= 0 ? 0.4 : 0));
+          leftPct = 50 + Math.sin(ang) * 44;
+          topPct = 50 - Math.cos(ang) * 38;
+          rot = ang * 180 / Math.PI;
+        }
+        const col = c.spawning ? "#ff5a2a" : "#ffb040";
+        return (
+          <div key={c.idx} data-testid={"fps-spawn-marker-" + c.idx} style={{ position: "fixed", left: leftPct + "%", top: topPct + "%", transform: "translate(-50%,-50%)", display: "flex", flexDirection: "column", alignItems: "center", opacity: Math.min(1, 0.45 + c.beacon * 0.55), pointerEvents: "none" }}>
+            <div style={{ width: 0, height: 0, borderLeft: "9px solid transparent", borderRight: "9px solid transparent", borderBottom: "15px solid " + col, transform: "rotate(" + rot.toFixed(1) + "deg)", filter: "drop-shadow(0 0 5px " + col + ")" }} />
+            <div style={{ marginTop: 2, fontSize: 10, fontWeight: 800, color: "#ffe2b8", background: "rgba(40,14,6,0.78)", padding: "1px 6px", borderRadius: 6, whiteSpace: "nowrap" }}>
+              {BURROW_NAMES[c.idx]} · {Math.round(dist)}m
+            </div>
+          </div>
+        );
+      })}
 
       {/* Walk-in Cowboy John Shop Prompt */}
       {props.nearShop && !props.shopOpen && !props.lookOpen && (
@@ -691,7 +748,7 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
               </label>
               <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
                 <input data-testid="look-aim-assist" type="checkbox" checked={props.lookSettings.aimAssist} onChange={(e) => props.onUpdateLook({ aimAssist: e.target.checked })} />
-                <span>Mild Aim Assist (gentle slowdown & soft pull near bugs)</span>
+                <span>Aim Assist (smoothly singles in on one nearby bug)</span>
               </label>
               <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
                 <input data-testid="look-invert-y" type="checkbox" checked={props.lookSettings.invertY} onChange={(e) => props.onUpdateLook({ invertY: e.target.checked })} />

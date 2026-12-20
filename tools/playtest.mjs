@@ -1243,9 +1243,22 @@ try {
       const bA = byKind(vA, "beetle"), bB = byKind(vB, "beetle");
       const gA = byKind(vA, "gnat"), gB = byKind(vB, "gnat");
       const cA = byKind(vA, "caterpillar"), cB = byKind(vB, "caterpillar");
-      check("fps 3d: walking legs animate over time", !!(bA && bB && Math.abs(bB.legRot - bA.legRot) > 0.01), JSON.stringify({ a: bA && bA.legRot, b: bB && bB.legRot }));
+      const legSamples = [bA && bA.legRot, bB && bB.legRot];
+      for (let i = 0; i < 6; i++) {
+        await api(page, "window.__CJCD.fpsStep(0.05)");
+        const bb = byKind((await api(page, "window.__CJCD.getFps()")).enemyVisuals || [], "beetle");
+        legSamples.push(bb && bb.legRot);
+      }
+      check("fps 3d: walking legs animate over time", legSamples.every((v) => typeof v === "number") && Math.max(...legSamples) - Math.min(...legSamples) > 0.01, JSON.stringify(legSamples));
       check("fps 3d: flying wings flap over time", !!(gA && gB && Math.abs(gB.wingRot - gA.wingRot) > 0.01), JSON.stringify({ a: gA && gA.wingRot, b: gB && gB.wingRot }));
-      check("fps 3d: caterpillar segments undulate over time", !!(cA && cB && Math.abs(cB.segY - cA.segY) > 0.005), JSON.stringify({ a: cA && cA.segY, b: cB && cB.segY }));
+      // (sample across several steps: segment lift is clamped at 0 for part of each cycle, so a single pair of samples can coincide)
+      const catSegs = [cA && cA.segY, cB && cB.segY];
+      for (let i = 0; i < 6; i++) {
+        await api(page, "window.__CJCD.fpsStep(0.05)");
+        const cc = byKind((await api(page, "window.__CJCD.getFps()")).enemyVisuals || [], "caterpillar");
+        catSegs.push(cc && cc.segY);
+      }
+      check("fps 3d: caterpillar segments undulate over time", catSegs.every((v) => typeof v === "number") && Math.max(...catSegs) - Math.min(...catSegs) > 0.005, JSON.stringify(catSegs));
       check("fps 3d: pests face a valid direction of travel", vB.every((v) => Number.isFinite(v.heading)), JSON.stringify(vB.slice(0, 4).map((v) => v.heading)));
 
       if (SHOTS_FPS) {
@@ -1268,7 +1281,7 @@ try {
 
     // Major FPS Expansion: walk-in Cowboy John Shop, 5 guns + shop tiers, walls, aggro + charged ranged, powerups, burrows, collision/jump, melee, aim assist, 3D towers, gentler early pacing
     {
-      const { page, errs } = await open(1280, 720);
+      let { page, errs } = await open(1280, 720);
       await startFps(page);
       await tap(page, "strain-indica"); await sleep(200);
       await api(page, "window.__CJCD.cash(2500)");
@@ -1392,9 +1405,127 @@ try {
       check("fps aim assist: can be toggled Off", (await api(page, "window.__CJCD.getLook()")).aimAssist === false);
       await api(page, "window.__CJCD.setLook({ aimAssist: true })");
 
+      // CLO-17: sticky single-target aim assist (fresh page so no towers shoot the test bugs)
+      await page.browserContext().close();
+      {
+      const fresh0 = await open(844, 390);
+      page = fresh0.page;
+      await startFps(page);
+      await tap(page, "strain-sativa"); await sleep(250);
+      f = await api(page, "window.__CJCD.getFps()");
+      await api(page, "window.__CJCD.setLook({ aimAssist: true })");
+      await api(page, "window.__CJCD.endWave()");
+      await api(page, "window.__CJCD.fpsStep(0.02)");
+      await api(page, "window.__CJCD.spawn('beetle', 1)");
+      await api(page, "window.__CJCD.spawn('beetle', 1)");
+      await api(page, "window.__CJCD.fpsStep(0.02)");
+      const aaDbg = await api(page, "window.__CJCD.dbg()");
+      const aaIds = aaDbg.enemies.filter((e) => e.kind === "beetle").map((e) => e.id);
+      const aaPos = (id) => { const e = aaDbg.enemies.find((o) => o.id === id); return { x: e.x / 20 + f.field.offX, z: e.y / 20 + f.field.offZ }; };
+      // Freeze-ish: read fresh positions
+      const fresh = async (id) => { const d = await api(page, "window.__CJCD.dbg()"); const e = d.enemies.find((o) => o.id === id); return { x: e.x / 20 + f.field.offX, z: e.y / 20 + f.field.offZ }; };
+      const A = await fresh(aaIds[0]);
+      // Stand 12m away from beetle A, aim 3 degrees off it
+      const standX = A.x + 12;
+      const yawTo = (px, pz, t) => Math.atan2(-(t.x - px), -(t.z - pz));
+      await api(page, "window.__CJCD.fpsAim(" + standX + ", " + A.z + ", " + (yawTo(standX, A.z, A) + 0.05) + ", -0.05)");
+      await api(page, "window.__CJCD.fpsStep(0.016)");
+      let aa = await api(page, "window.__CJCD.getFps()");
+      const lock1 = aa.aimLockId;
+      check("fps aim assist: singles in on the enemy near the crosshair", lock1 !== null && aaIds.includes(lock1), JSON.stringify({ lock1, aaIds }));
+      // Let it pull: error should shrink smoothly without overshoot
+      const aaErrs = [];
+      for (let i = 0; i < 40; i++) {
+        await api(page, "window.__CJCD.fpsStep(0.016)");
+        const st = await api(page, "window.__CJCD.getFps()");
+        const t = await fresh(lock1);
+        const want = yawTo(st.x, st.z, t);
+        aaErrs.push(Math.atan2(Math.sin(want - st.yaw), Math.cos(want - st.yaw)));
+      }
+      const signFlips = aaErrs.filter((v, i) => i > 0 && Math.sign(v) !== Math.sign(aaErrs[i - 1]) && Math.abs(v) > 0.003 && Math.abs(aaErrs[i - 1]) > 0.003).length;
+      check("fps aim assist: pull converges smoothly onto the locked enemy without overshoot/oscillation", Math.abs(aaErrs[aaErrs.length - 1]) < Math.abs(aaErrs[0]) * 0.5 && signFlips === 0, JSON.stringify({ first: aaErrs[0], last: aaErrs[aaErrs.length - 1], signFlips }));
+      // Hysteresis: nudge aim ~8 deg off the locked target (outside acquire cone, inside release cone) -> same lock retained
+      {
+        const st = await api(page, "window.__CJCD.getFps()");
+        const t = await fresh(lock1);
+        await api(page, "window.__CJCD.fpsAim(" + st.x + ", " + st.z + ", " + (yawTo(st.x, st.z, t) + 0.14) + ", -0.05)");
+        await api(page, "window.__CJCD.fpsStep(0.016)");
+        const st2 = await api(page, "window.__CJCD.getFps()");
+        check("fps aim assist: sticky lock keeps the same enemy inside the wider release cone (no target hopping)", st2.aimLockId === lock1, JSON.stringify({ lock1, now: st2.aimLockId }));
+        // Steer deliberately far away (> release cone) -> lock released
+        await api(page, "window.__CJCD.fpsAim(" + st.x + ", " + st.z + ", " + (yawTo(st.x, st.z, t) + 1.2) + ", -0.05)");
+        await api(page, "window.__CJCD.fpsStep(0.016)");
+        const st3 = await api(page, "window.__CJCD.getFps()");
+        check("fps aim assist: lock releases when the player deliberately steers away", st3.aimLockId !== lock1, JSON.stringify({ lock1, now: st3.aimLockId }));
+        // Yaw wrap robustness: large accumulated yaw offset by full turns still pulls correctly
+        const t4 = await fresh(lock1);
+        await api(page, "window.__CJCD.fpsAim(" + st.x + ", " + st.z + ", " + (yawTo(st.x, st.z, t4) + 0.06 - Math.PI * 6) + ", -0.05)");
+        const before = await api(page, "window.__CJCD.getFps()");
+        for (let i = 0; i < 30; i++) await api(page, "window.__CJCD.fpsStep(0.016)");
+        const after = await api(page, "window.__CJCD.getFps()");
+        const t5 = await fresh(lock1);
+        const eB = Math.abs(Math.atan2(Math.sin(yawTo(before.x, before.z, t4) - before.yaw), Math.cos(yawTo(before.x, before.z, t4) - before.yaw)));
+        const eA = Math.abs(Math.atan2(Math.sin(yawTo(after.x, after.z, t5) - after.yaw), Math.cos(yawTo(after.x, after.z, t5) - after.yaw)));
+        check("fps aim assist: works with wrapped/accumulated yaw (multi-turn) and locks", after.aimLockId === lock1 && eA < eB, JSON.stringify({ lock: after.aimLockId, lock1, eB, eA }));
+      }
+      await api(page, "window.__CJCD.setLook({ aimAssist: false })");
+      await api(page, "window.__CJCD.fpsStep(0.016)");
+      check("fps aim assist: toggled Off clears the lock", (await api(page, "window.__CJCD.getFps()")).aimLockId === null);
+      await api(page, "window.__CJCD.setLook({ aimAssist: true })");
+
+      await page.browserContext().close();
+      }
+      {
+      const fresh1 = await open(844, 390);
+      page = fresh1.page;
+      await startFps(page);
+      await tap(page, "strain-sativa"); await sleep(250);
+      f = await api(page, "window.__CJCD.getFps()");
+      // CLO-17: spawn burrow beacons + callout, bugs emerge at burrows
+      await api(page, "window.__CJCD.endWave()");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      for (let i = 0; i < 20; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      let bf = await api(page, "window.__CJCD.getFps()");
+      const prepLit = bf.burrows.filter((b) => b.beacon > 0.3).length;
+      check("fps burrow beacon: upcoming spawn burrows light up before the wave starts (prep)", prepLit >= 1 && prepLit <= 4, JSON.stringify(bf.burrows.map((b) => +b.beacon.toFixed(2))));
+      await api(page, "window.__CJCD.startWave()");
+      let calloutSeen = "";
+      let calloutDom = false;
+      for (let i = 0; i < 12 && !calloutDom; i++) { await sleep(100); calloutDom = await has(page, "fps-spawn-callout"); }
+      check("fps burrow beacon: spawn callout banner rendered in HUD", calloutDom === true, String(calloutDom));
+      for (let i = 0; i < 80; i++) {
+        await api(page, "window.__CJCD.fpsStep(0.05)");
+        const st = await api(page, "window.__CJCD.getFps()");
+        if (st.spawnCallout) calloutSeen = st.spawnCallout;
+      }
+      bf = await api(page, "window.__CJCD.getFps()");
+      const litActive = bf.burrows.filter((b) => b.beacon > 0.5).length;
+      check("fps burrow beacon: active burrows stay lit while the wave is spawning", litActive >= 1, JSON.stringify(bf.burrows.map((b) => +b.beacon.toFixed(2))));
+      check("fps burrow beacon: HUD spawn callout names the burrow(s)", /Burrow/.test(calloutSeen), calloutSeen);
+      const bd = await api(page, "window.__CJCD.dbg()");
+      await api(page, "window.__CJCD.spawn('beetle', 1)");
+      const bdNew = await api(page, "window.__CJCD.dbg()");
+      const newest = bdNew.enemies[bdNew.enemies.length - 1];
+      const atBurrow = bf.burrows.some((b) => Math.hypot(newest.x / 20 + bf.field.offX - b.x, newest.y / 20 + bf.field.offZ - b.z) < 2.5);
+      bd.enemies = [newest];
+      check("fps burrow beacon: spawned bugs emerge at the burrows", bd.enemies.length > 0 && atBurrow, JSON.stringify(bd.enemies.map((e) => [e.kind, Math.round(e.x), Math.round(e.y)])));
+
+      // CLO-17: power-up drops rarer, weighted to elites/bosses
+      const dc = await api(page, "({ mite: window.__CJCD.fpsPowerupDropChance('mite'), aphid: window.__CJCD.fpsPowerupDropChance('aphid'), inchworm: window.__CJCD.fpsPowerupDropChance('inchworm'), gnat: window.__CJCD.fpsPowerupDropChance('gnat'), caterpillar: window.__CJCD.fpsPowerupDropChance('caterpillar'), locust: window.__CJCD.fpsPowerupDropChance('locust'), mildew: window.__CJCD.fpsPowerupDropChance('mildew'), beetle: window.__CJCD.fpsPowerupDropChance('beetle'), queen: window.__CJCD.fpsPowerupDropChance('queen'), king: window.__CJCD.fpsPowerupDropChance('king'), joe: window.__CJCD.fpsPowerupDropChance('joe') })");
+      const smallOk = ["mite", "aphid", "inchworm", "gnat"].every((k) => dc[k] >= 0.02 && dc[k] <= 0.03);
+      const medOk = ["caterpillar", "locust", "mildew"].every((k) => dc[k] >= 0.06 && dc[k] <= 0.08);
+      check("fps powerups: rare drops on small (~2-3%) & medium (~6-8%) bugs", smallOk && medOk, JSON.stringify(dc));
+      check("fps powerups: elites drop more often (beetle ~25%, queen ~60%) and bosses always (king/joe 100%)", dc.beetle > dc.caterpillar && dc.queen > dc.beetle && dc.king === 1 && dc.joe === 1, JSON.stringify(dc));
+
+      // CLO-17: hemp plant moved further back (east), shop still behind it and inside the fence
+      const pf = await api(page, "window.__CJCD.getFps()");
+      const plantX = pf.plant.x / 20 + pf.field.offX;
+      check("fps plant: hemp plant shifted further back (~7m east of the old spot)", Math.abs(pf.plant.x - (958 + 140)) < 0.01 && pf.barn.cx > plantX + 10 && pf.barn.cx + pf.barn.w / 2 < pf.field.w - 1.5, JSON.stringify({ plant: pf.plant, plantX, barn: pf.barn.cx }));
+
       check("fps expansion: zero page errors", errs.length === 0, errs.join(" | "));
       await page.browserContext().close();
     }
+      }
   }
 
   if (SHOTS) {

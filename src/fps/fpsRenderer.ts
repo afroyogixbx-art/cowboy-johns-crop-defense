@@ -58,6 +58,10 @@ interface BurrowVisual {
   group: THREE.Group;
   glowMat: THREE.MeshStandardMaterial;
   dustRing: THREE.Mesh;
+  beam: THREE.Mesh;
+  beamCore: THREE.Mesh;
+  warnRing: THREE.Mesh;
+  plume: THREE.Mesh[];
 }
 
 function makeDamageTexture(text: string, crit: boolean, kill: boolean): THREE.CanvasTexture {
@@ -651,7 +655,39 @@ export class FpsWorldRenderer {
       g.position.set(b.x, 0, b.z);
       g.rotation.y = b.angle;
       this.scene.add(g);
-      this.burrowVisuals.push({ group: g, glowMat, dustRing });
+      // Tall glowing warning beacon: outer fiery pillar + bright core, visible across the whole ranch
+      const beam = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.5, 2.3, 46, 14, 1, true),
+        new THREE.MeshBasicMaterial({ color: "#ff6a1e", transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending, fog: false }),
+      );
+      beam.position.set(0, 23, 0.4);
+      g.add(beam);
+      const beamCore = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.45, 0.75, 52, 10, 1, true),
+        new THREE.MeshBasicMaterial({ color: "#ffd36a", transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending, fog: false }),
+      );
+      beamCore.position.set(0, 26, 0.4);
+      g.add(beamCore);
+      const warnRing = new THREE.Mesh(
+        new THREE.RingGeometry(2.9, 3.9, 28),
+        new THREE.MeshBasicMaterial({ color: "#ff8a2a", side: THREE.DoubleSide, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }),
+      );
+      warnRing.rotation.x = -Math.PI / 2;
+      warnRing.position.set(0, 0.09, 0.4);
+      g.add(warnRing);
+      // Rising dirt/ember/smoke plume puffs
+      const plume: THREE.Mesh[] = [];
+      for (let k = 0; k < 7; k++) {
+        const puff = new THREE.Mesh(
+          new THREE.SphereGeometry(0.55 + (k % 3) * 0.18, 8, 6),
+          new THREE.MeshBasicMaterial({ color: k % 2 ? "#ff7a2a" : "#6a4a36", transparent: true, opacity: 0, depthWrite: false }),
+        );
+        puff.position.set(0, 1 + k, 0.4);
+        g.add(puff);
+        plume.push(puff);
+      }
+
+      this.burrowVisuals.push({ group: g, glowMat, dustRing, beam, beamCore, warnRing, plume });
     }
   }
 
@@ -893,7 +929,27 @@ export class FpsWorldRenderer {
     for (let i = 0; i < this.burrowVisuals.length; i++) {
       const bv = this.burrowVisuals[i];
       const pulse = inp.fps.burrowPulse[i] ?? 0;
-      bv.glowMat.emissiveIntensity = 0.18 + pulse * 1.8 + Math.sin(inp.time * 3 + i) * 0.08;
+      const beacon = inp.fps.burrowBeacon[i] ?? 0;
+      const throb = 0.78 + 0.22 * Math.sin(inp.time * 5.2 + i * 1.3);
+      const bm = bv.beam.material as THREE.MeshBasicMaterial;
+      bm.opacity = beacon * 0.42 * throb;
+      bm.color.set(pulse > 0.2 ? "#ff3a14" : "#ff6a1e");
+      (bv.beamCore.material as THREE.MeshBasicMaterial).opacity = beacon * 0.75 * throb;
+      bv.beam.scale.set(1 + pulse * 0.35, 1, 1 + pulse * 0.35);
+      const wm = bv.warnRing.material as THREE.MeshBasicMaterial;
+      const ringPhase = (inp.time * 0.9 + i * 0.2) % 1;
+      wm.opacity = beacon * (1 - ringPhase) * 0.85;
+      const wr = 1 + ringPhase * 0.9;
+      bv.warnRing.scale.set(wr, wr, 1);
+      for (let k = 0; k < bv.plume.length; k++) {
+        const puff = bv.plume[k];
+        const ph = (inp.time * 0.42 + k / bv.plume.length + i * 0.13) % 1;
+        puff.position.set(Math.sin(ph * 9 + k) * (0.4 + ph * 1.2), 1.2 + ph * 13, 0.4 + Math.cos(ph * 7 + k) * (0.3 + ph));
+        const ps = 0.7 + ph * 2.2;
+        puff.scale.set(ps, ps, ps);
+        (puff.material as THREE.MeshBasicMaterial).opacity = beacon * (1 - ph) * 0.7;
+      }
+      bv.glowMat.emissiveIntensity = 0.18 + Math.max(pulse, beacon * 0.8) * 2.2 + Math.sin(inp.time * 3 + i) * 0.08;
       const rMat = bv.dustRing.material as THREE.MeshBasicMaterial;
       rMat.opacity = pulse * 0.65;
       const rs = 1 + (1 - pulse) * 0.55;
