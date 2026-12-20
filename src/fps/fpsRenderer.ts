@@ -1,5 +1,7 @@
 import * as THREE from "three";
-import { EYE_HEIGHT, FIELD_D, FIELD_W, FPS_OFF_X, FPS_OFF_Z, FPS_PEST_SCALE, getEnemy3DHeight, PLANT_3D, simToFpsX, simToFpsZ, WORLD_SCALE } from "./fpsEngine";
+import { EYE_HEIGHT, FIELD_D, FIELD_W, FPS_OFF_X, FPS_OFF_Z, getEnemy3DHeight, PLANT_3D, simToFpsX, simToFpsZ, WORLD_SCALE } from "./fpsEngine";
+import { animatePestModel, buildPestModel, disposePestModel } from "./fpsPestModels";
+import type { PestModelRig } from "./fpsPestModels";
 import type { FpsSimEnemy, FpsSimTower, FpsState } from "./fpsEngine";
 
 export type DrawEnemySpriteFn = (
@@ -24,15 +26,14 @@ export interface FpsRenderInput {
   towerRanges: Record<number, number>;
 }
 
-const SPRITE_FRAMES = 4;
-
 interface EnemyVisual {
   group: THREE.Group;
-  sprite: THREE.Sprite;
+  rig: PestModelRig;
   shadow: THREE.Mesh;
-  hpBg: THREE.Mesh;
-  hpFill: THREE.Mesh;
   kind: string;
+  prevX: number;
+  prevZ: number;
+  heading: number;
 }
 
 /** Draw a damage number into a canvas texture. */
@@ -58,74 +59,6 @@ function makeDamageTexture(text: string, crit: boolean, kill: boolean): THREE.Ca
   return tex;
 }
 
-/**
- * First-person only post-process of a pest billboard (the shared 2D drawing code is untouched):
- * darker, desaturated, sickly tones, harsher contrast, a dark jagged outline with spikes,
- * and glowing red eyes, so the bugs read as monsters rather than cartoons.
- */
-function monsterizePestTexture(cv: HTMLCanvasElement, isHurt: boolean): void {
-  const ctx = cv.getContext("2d");
-  if (!ctx) return;
-  const w = cv.width, h = cv.height;
-  const src = ctx.getImageData(0, 0, w, h);
-  const s = src.data;
-  const alpha = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) alpha[i] = s[i * 4 + 3];
-  const out = ctx.createImageData(w, h);
-  const o = out.data;
-  const R = 3;
-  // Dark outline + spikes around the silhouette
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      if (alpha[i] > 40) continue;
-      let near = 0;
-      for (let dy = -R; dy <= R && !near; dy++) {
-        for (let dx = -R; dx <= R; dx++) {
-          const xx = x + dx, yy = y + dy;
-          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-          if (alpha[yy * w + xx] > 90 && dx * dx + dy * dy <= R * R) { near = 1; break; }
-        }
-      }
-      if (!near) continue;
-      const spike = ((x * 7 + y * 13) % 11 === 0) ? 1 : 0;
-      if (spike) {
-        // extend a thin spike outward by checking a farther ring
-        let far = false;
-        for (let dy = -R - 3; dy <= R + 3 && !far; dy++) for (let dx = -R - 3; dx <= R + 3; dx++) {
-          const xx = x + dx, yy = y + dy;
-          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-          if (alpha[yy * w + xx] > 90 && ((x * 3 + y) % 5 === 0)) { far = true; break; }
-        }
-        if (!far) continue;
-      }
-      o[i * 4] = 14; o[i * 4 + 1] = 8; o[i * 4 + 2] = 8; o[i * 4 + 3] = 235;
-    }
-  }
-  // Body recolor
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      if (alpha[i] <= 40) continue;
-      let r = s[i * 4], g = s[i * 4 + 1], b = s[i * 4 + 2];
-      const lum = 0.3 * r + 0.59 * g + 0.11 * b;
-      // desaturate
-      r = lum + (r - lum) * 0.55; g = lum + (g - lum) * 0.55; b = lum + (b - lum) * 0.55;
-      // harsher contrast and darken
-      const c = (v: number): number => Math.max(0, Math.min(255, (v - 128) * 1.35 + 128)) * 0.62;
-      r = c(r); g = c(g); b = c(b);
-      // sickly tint: push toward dark olive / bruised purple
-      r = r * 0.95 + 10; g = g * 0.9 + 8; b = b * 0.8 + 12;
-      // bright cartoon highlights (eyes / whites) become glowing red
-      const bright = lum > 205 && Math.abs(s[i * 4] - s[i * 4 + 1]) < 50 && Math.abs(s[i * 4 + 1] - s[i * 4 + 2]) < 50;
-      if (bright) { r = 235; g = 30 + lum * 0.05; b = 18; }
-      if (isHurt) { r = Math.min(255, r + 40); }
-      o[i * 4] = r; o[i * 4 + 1] = g; o[i * 4 + 2] = b; o[i * 4 + 3] = alpha[i];
-    }
-  }
-  ctx.putImageData(out, 0, 0);
-}
-
 export class FpsWorldRenderer {
   private renderer: THREE.WebGLRenderer | null = null;
   private scene: THREE.Scene;
@@ -141,8 +74,6 @@ export class FpsWorldRenderer {
   private previewPillar: THREE.Mesh;
   private lookRing: THREE.Mesh;
 
-  private enemyTexNormal = new Map<string, THREE.CanvasTexture[]>();
-  private enemyTexHurt = new Map<string, THREE.CanvasTexture>();
   private enemyVisuals = new Map<number, EnemyVisual>();
   private towerVisuals = new Map<number, THREE.Group>();
   private cropVisuals = new Map<number, THREE.Group>();
@@ -151,13 +82,12 @@ export class FpsWorldRenderer {
   private fxGroup: THREE.Group;
   private dmgSprites: THREE.Sprite[] = [];
 
-  private drawEnemySprite: DrawEnemySpriteFn;
   private webglOk = false;
   private canvas: HTMLCanvasElement;
 
-  constructor(canvas: HTMLCanvasElement, drawEnemySprite: DrawEnemySpriteFn) {
+  constructor(canvas: HTMLCanvasElement, _drawEnemySprite: DrawEnemySpriteFn) {
     this.canvas = canvas;
-    this.drawEnemySprite = drawEnemySprite;
+    void _drawEnemySprite;
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color("#8ec5eb");
     this.scene.fog = new THREE.Fog("#b8d9c8", 60, 165);
@@ -179,9 +109,12 @@ export class FpsWorldRenderer {
     // Lights
     const hemi = new THREE.HemisphereLight("#e8f4ff", "#4a6b30", 0.95);
     this.scene.add(hemi);
-    const sun = new THREE.DirectionalLight("#fff3d4", 1.15);
+    const sun = new THREE.DirectionalLight("#fff3d4", 1.25);
     sun.position.set(22, 34, 14);
     this.scene.add(sun);
+    const rim = new THREE.DirectionalLight("#90b4d8", 0.52);
+    rim.position.set(-24, 16, -20);
+    this.scene.add(rim);
 
     this.buildFarmEnvironment();
 
@@ -459,43 +392,6 @@ export class FpsWorldRenderer {
     return { group: g, muzzle, scope, barrel };
   }
 
-  private getEnemyTextures(kind: string): { frames: THREE.CanvasTexture[]; hurt: THREE.CanvasTexture } {
-    let frames = this.enemyTexNormal.get(kind);
-    let hurt = this.enemyTexHurt.get(kind);
-    if (frames && hurt) return { frames, hurt };
-
-    const makeTex = (t: number, isHurt: boolean): THREE.CanvasTexture => {
-      const cv = document.createElement("canvas");
-      cv.width = 128;
-      cv.height = 128;
-      const ctx = cv.getContext("2d");
-      if (ctx) {
-        ctx.clearRect(0, 0, 128, 128);
-        ctx.save();
-        ctx.translate(64, 64);
-        // Scale up crisp 2D pest sprite (which draws around +/-22..30px) to fill 128x128 billboard
-        const sc = kind === "king" || kind === "joe" ? 1.85 : kind === "queen" ? 2.1 : 2.55;
-        ctx.scale(sc, sc);
-        this.drawEnemySprite(ctx, kind, t, isHurt);
-        ctx.restore();
-        // First-person only: turn the cartoon pest into a larger, darker, monster-like creature.
-        monsterizePestTexture(cv, isHurt);
-      }
-      const tex = new THREE.CanvasTexture(cv);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      return tex;
-    };
-
-    frames = [];
-    for (let i = 0; i < SPRITE_FRAMES; i++) {
-      frames.push(makeTex((i / SPRITE_FRAMES) * 0.8, false));
-    }
-    hurt = makeTex(0, true);
-    this.enemyTexNormal.set(kind, frames);
-    this.enemyTexHurt.set(kind, hurt);
-    return { frames, hurt };
-  }
-
   private buildTowerMesh(kind: string, colorHex: string): THREE.Group {
     const g = new THREE.Group();
     const col = new THREE.Color(colorHex || "#c47a2c");
@@ -580,70 +476,64 @@ export class FpsWorldRenderer {
     this.mutGroup.visible = !!inp.mut;
     if (inp.mut) this.mutGroup.rotation.z = Math.sin(inp.time * 1.7 + 1) * 0.04;
 
-    // Sync Enemies (exact drawEnemySprite billboards!)
+    // Sync Enemies (animated 3D procedural pest models; no health bars in first-person)
     const aliveIds = new Set<number>();
-    const frameIdx = Math.floor(inp.time * 6) % SPRITE_FRAMES;
     for (const e of inp.enemies) {
       if (e.hp <= 0) continue;
       aliveIds.add(e.id);
+      const ex = simToFpsX(e.x);
+      const ez = simToFpsZ(e.y);
       let vis = this.enemyVisuals.get(e.id);
-      const texSet = this.getEnemyTextures(e.kind);
       if (!vis) {
         const group = new THREE.Group();
-        const mat = new THREE.SpriteMaterial({ map: texSet.frames[0], transparent: true, alphaTest: 0.08 });
-        const sprite = new THREE.Sprite(mat);
-        const sz = (e.kind === "king" || e.kind === "joe" ? 2.8 : e.kind === "queen" ? 2.1 : Math.max(1.05, (e.r / WORLD_SCALE) * 2.5)) * FPS_PEST_SCALE;
-        sprite.scale.set(sz, sz, 1);
-        group.add(sprite);
+        const rig = buildPestModel(e.kind, e.flying);
+        group.add(rig.root);
 
+        const shadowR = Math.max(0.24, rig.scale * 0.44);
         const shadow = new THREE.Mesh(
-          new THREE.CircleGeometry(sz * 0.36, 12),
-          new THREE.MeshBasicMaterial({ color: "#000000", transparent: true, opacity: 0.32 }),
+          new THREE.CircleGeometry(shadowR, 14),
+          new THREE.MeshBasicMaterial({ color: "#000000", transparent: true, opacity: e.flying || e.kind === "king" ? 0.34 : 0.48 }),
         );
         shadow.rotation.x = -Math.PI / 2;
-        (shadow.material as THREE.MeshBasicMaterial).opacity = 0.5;
         shadow.position.y = 0.04;
         group.add(shadow);
 
-        const hpBg = new THREE.Mesh(new THREE.PlaneGeometry(sz * 0.65, 0.12), new THREE.MeshBasicMaterial({ color: "#221810", side: THREE.DoubleSide }));
-        const hpFill = new THREE.Mesh(new THREE.PlaneGeometry(sz * 0.62, 0.08), new THREE.MeshBasicMaterial({ color: "#5ce060", side: THREE.DoubleSide }));
-        group.add(hpBg);
-        group.add(hpFill);
-
+        const initHeading = Math.atan2(PLANT_3D.x - ex, PLANT_3D.z - ez);
+        group.rotation.y = initHeading;
         this.scene.add(group);
-        vis = { group, sprite, shadow, hpBg, hpFill, kind: e.kind };
+        vis = { group, rig, shadow, kind: e.kind, prevX: ex, prevZ: ez, heading: initHeading };
         this.enemyVisuals.set(e.id, vis);
       }
 
       const meta = inp.fps.enemyMeta.get(e.id);
-      const ex = simToFpsX(e.x);
-      const ez = simToFpsZ(e.y);
       const ey = getEnemy3DHeight(e, meta, inp.time);
-      vis.group.position.set(ex, 0, ez);
-      vis.sprite.position.y = ey;
-
-      const smat = vis.sprite.material as THREE.SpriteMaterial;
-      smat.map = e.hitT > 0 ? texSet.hurt : texSet.frames[(frameIdx + (e.id % SPRITE_FRAMES)) % SPRITE_FRAMES];
-      smat.opacity = e.camo && inp.fps.gun.scope < 1 ? 0.38 : 1.0;
-
-      // No health bars on creatures in first-person mode: hits show damage numbers instead.
-      const showHp = false;
-      vis.hpBg.visible = false;
-      vis.hpFill.visible = false;
-      if (showHp) {
-        const hpY = ey + vis.sprite.scale.y * 0.56;
-        vis.hpBg.position.set(0, hpY, 0);
-        vis.hpBg.lookAt(this.camera.position);
-        const pct = Math.max(0.02, e.hp / Math.max(1, e.max));
-        vis.hpFill.scale.x = pct;
-        vis.hpFill.position.set(0, hpY, 0);
-        vis.hpFill.lookAt(this.camera.position);
-        (vis.hpFill.material as THREE.MeshBasicMaterial).color.set(pct > 0.5 ? "#5ce060" : pct > 0.25 ? "#f0b840" : "#e84838");
+      const dx = ex - vis.prevX;
+      const dz = ez - vis.prevZ;
+      if (dx * dx + dz * dz > 1e-6) {
+        const targetHeading = Math.atan2(dx, dz);
+        const diff = ((targetHeading - vis.heading + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+        vis.heading += diff * 0.32;
+        vis.prevX = ex;
+        vis.prevZ = ez;
       }
+
+      vis.group.position.set(ex, 0, ez);
+      vis.group.rotation.y = vis.heading;
+      vis.rig.root.position.y = vis.rig.flying ? ey : 0;
+
+      animatePestModel(vis.rig, inp.time, e.id, {
+        hurt: e.hitT > 0,
+        camoHidden: e.camo && inp.fps.gun.scope < 1,
+        moving: e.stun <= 0,
+        slowFactor: 1 - Math.min(0.65, e.slow || 0),
+      });
     }
     for (const [id, vis] of this.enemyVisuals) {
       if (!aliveIds.has(id)) {
         this.scene.remove(vis.group);
+        disposePestModel(vis.rig);
+        vis.shadow.geometry.dispose();
+        (vis.shadow.material as THREE.Material).dispose();
         this.enemyVisuals.delete(id);
       }
     }
@@ -794,11 +684,55 @@ export class FpsWorldRenderer {
     }
   }
 
+  getEnemyVisualDebug(): {
+    id: number;
+    kind: string;
+    scale: number;
+    meshCount: number;
+    hasSprite: boolean;
+    heading: number;
+    legRot: number;
+    wingRot: number;
+    segY: number;
+  }[] {
+    const out: {
+      id: number;
+      kind: string;
+      scale: number;
+      meshCount: number;
+      hasSprite: boolean;
+      heading: number;
+      legRot: number;
+      wingRot: number;
+      segY: number;
+    }[] = [];
+    for (const [id, vis] of this.enemyVisuals) {
+      let hasSprite = false;
+      vis.group.traverse((obj) => {
+        if ((obj as THREE.Sprite).isSprite) hasSprite = true;
+      });
+      out.push({
+        id,
+        kind: vis.kind,
+        scale: vis.rig.scale,
+        meshCount: vis.rig.meshCount,
+        hasSprite,
+        heading: vis.heading,
+        legRot: vis.rig.legs[0]?.pivot.rotation.y ?? vis.rig.legs[0]?.pivot.rotation.x ?? 0,
+        wingRot: vis.rig.wings[0]?.pivot.rotation.z ?? 0,
+        segY: vis.rig.segments[1]?.node.position.y ?? 0,
+      });
+    }
+    return out;
+  }
+
   dispose(): void {
-    for (const list of this.enemyTexNormal.values()) for (const tx of list) tx.dispose();
-    for (const tx of this.enemyTexHurt.values()) tx.dispose();
-    this.enemyTexNormal.clear();
-    this.enemyTexHurt.clear();
+    for (const vis of this.enemyVisuals.values()) {
+      disposePestModel(vis.rig);
+      vis.shadow.geometry.dispose();
+      (vis.shadow.material as THREE.Material).dispose();
+    }
+    this.enemyVisuals.clear();
     this.renderer?.dispose();
     this.renderer = null;
   }

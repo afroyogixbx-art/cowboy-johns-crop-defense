@@ -1225,6 +1225,29 @@ try {
       f = await api(page, "window.__CJCD.getFps()");
       check("fps hit: damage numbers and particles fade away", f.damageNumbers.length === 0 && f.particles === 0, JSON.stringify({ d: f.damageNumbers.length, p: f.particles }));
       check("fps hit: no page errors", errs.length === 0, errs.join(" | "));
+      // 3D pest models, size variety, and animation checks
+      await api(page, "(() => { const C = window.__CJCD; C.spawn('mite', 1); C.spawn('aphid', 1); C.spawn('inchworm', 1); C.spawn('gnat', 1); C.spawn('beetle', 1); C.spawn('caterpillar', 1); C.spawn('locust', 1); C.spawn('queen', 1); C.spawn('king', 1); C.spawn('mildew', 1); C.spawn('joe', 1); })()");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      const f3a = await api(page, "window.__CJCD.getFps()");
+      const vA = f3a.enemyVisuals || [];
+      const byKind = (arr, k) => arr.find((v) => v.kind === k);
+      const kinds = ["mite", "aphid", "inchworm", "gnat", "beetle", "caterpillar", "locust", "queen", "king", "mildew", "joe"];
+      check("fps 3d: all 11 pest types built as 3D meshes with no billboards", kinds.every((k) => { const v = byKind(vA, k); return v && !v.hasSprite && v.meshCount >= 8; }), JSON.stringify(vA.map((v) => ({ k: v.kind, m: v.meshCount, sp: v.hasSprite }))));
+      const smalls = ["mite", "aphid", "inchworm", "gnat"].map((k) => byKind(vA, k));
+      const beetleV = byKind(vA, "beetle");
+      check("fps 3d: small bugs (mite/aphid/inchworm/gnat) are small (<= 0.7m)", smalls.every((v) => v && v.scale <= 0.7), JSON.stringify(smalls.map((v) => v && [v.kind, v.scale])));
+      check("fps 3d: armored beetle is larger than before (> 2.0m) and >3x small bugs", !!(beetleV && beetleV.scale > 2.0 && smalls.every((v) => beetleV.scale > v.scale * 3)), JSON.stringify({ beetle: beetleV && beetleV.scale, mite: smalls[0] && smalls[0].scale }));
+      for (let i = 0; i < 4; i++) await api(page, "window.__CJCD.fpsStep(0.06)");
+      const f3b = await api(page, "window.__CJCD.getFps()");
+      const vB = f3b.enemyVisuals || [];
+      const bA = byKind(vA, "beetle"), bB = byKind(vB, "beetle");
+      const gA = byKind(vA, "gnat"), gB = byKind(vB, "gnat");
+      const cA = byKind(vA, "caterpillar"), cB = byKind(vB, "caterpillar");
+      check("fps 3d: walking legs animate over time", !!(bA && bB && Math.abs(bB.legRot - bA.legRot) > 0.01), JSON.stringify({ a: bA && bA.legRot, b: bB && bB.legRot }));
+      check("fps 3d: flying wings flap over time", !!(gA && gB && Math.abs(gB.wingRot - gA.wingRot) > 0.01), JSON.stringify({ a: gA && gA.wingRot, b: gB && gB.wingRot }));
+      check("fps 3d: caterpillar segments undulate over time", !!(cA && cB && Math.abs(cB.segY - cA.segY) > 0.005), JSON.stringify({ a: cA && cA.segY, b: cB && cB.segY }));
+      check("fps 3d: pests face a valid direction of travel", vB.every((v) => Number.isFinite(v.heading)), JSON.stringify(vB.slice(0, 4).map((v) => v.heading)));
+
       if (SHOTS_FPS) {
         await api(page, "window.__CJCD.spawn('beetle', 2)");
         await api(page, "window.__CJCD.spawn('mite', 3)");

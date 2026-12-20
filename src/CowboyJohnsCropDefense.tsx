@@ -6229,6 +6229,7 @@ export default function CowboyJohnsCropDefense() {
           padConnected: s.fps.padConnected,
           padName: s.fps.padName,
           webglOk: fpsRendererRef.current?.isWebglOk() ?? false,
+          enemyVisuals: fpsRendererRef.current?.getEnemyVisualDebug() ?? [],
           field: { w: FPS_FIELD_W, d: FPS_FIELD_D, offX: FPS_OFF_X, offZ: FPS_OFF_Z, simBounds: { ...FPS_SIM_BOUNDS } },
           damageNumbers: s.fps.damageNumbers.map((d) => ({ text: d.text, crit: d.crit, kill: d.kill })),
           particles: s.fps.particles.length,
