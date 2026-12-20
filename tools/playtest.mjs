@@ -17,6 +17,8 @@ const CHROME = process.env.CHROME || "/usr/bin/google-chrome";
 const SHOTS = process.env.SHOTS || "";
 const ONLY_SHOTS = process.env.ONLY_SHOTS === "1";
 const SHOTS_V5 = process.env.SHOTS_V5 || "";
+const SHOTS_FPS = process.env.SHOTS_FPS || "";
+const ONLY_FPS = process.env.ONLY_FPS === "1";
 
 function waitPort(port, ms) {
   const t0 = Date.now();
@@ -33,7 +35,7 @@ let pass = 0, fail = 0;
 function check(name, ok, info = "") { if (ok) { pass++; console.log("  ok  " + name); } else { fail++; console.log("  FAIL " + name + (info ? " :: " + info : "")); } }
 
 const srv = spawn(process.execPath, [path.join(ROOT, "node_modules/vite/bin/vite.js"), "preview", "--port", String(PORT), "--strictPort", "--host", "127.0.0.1"], { cwd: ROOT, stdio: "ignore" });
-const browser = await (async () => { await waitPort(PORT, 20000); return puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-sandbox", "--disable-gpu"] }); })();
+const browser = await (async () => { await waitPort(PORT, 20000); return puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"] }); })();
 const URL0 = "http://127.0.0.1:" + PORT + "/";
 
 async function open(w, h) {
@@ -113,7 +115,7 @@ async function midwaveShot(w, h, tag) {
 }
 
 try {
-  if (!ONLY_SHOTS) {
+  if (!ONLY_SHOTS && !ONLY_FPS) {
     console.log("planting phase + strains");
     for (const strain of ["sativa", "indica"]) {
       const { page, errs } = await open(390, 844);
@@ -214,7 +216,7 @@ try {
       await page.browserContext().close();
     }
   }
-  if (!ONLY_SHOTS) {
+  if (!ONLY_SHOTS && !ONLY_FPS) {
   console.log("strain abilities (hummingbird, sunflower, garlic, lavender)");
   {
     const med = (a) => { const b = a.slice().sort((x, y) => x - y); return b.length ? b[Math.floor(b.length / 2)] : null; };
@@ -726,6 +728,248 @@ try {
       await page.browserContext().close();
     }
   }
+  }
+
+
+  if (!ONLY_SHOTS) {
+    console.log("FPS mode, controller, look settings, shop, strains, old saves");
+    // 1. Mode picker & persistence
+    {
+      const { page, errs } = await open(844, 390);
+      check("fps: default mode is td", (await api(page, "window.__CJCD.getMode()")) === "td");
+      check("fps: title screen has mode-picker", (await has(page, "mode-picker")) && (await has(page, "mode-td")) && (await has(page, "mode-fps")));
+      await tap(page, "mode-fps");
+      check("fps: clicking mode-fps sets fps mode", (await api(page, "window.__CJCD.getMode()")) === "fps");
+      await page.reload({ waitUntil: "networkidle0" });
+      check("fps: chosen mode persists across reload", (await api(page, "window.__CJCD.getMode()")) === "fps");
+      if (SHOTS_FPS) {
+        await page.screenshot({ path: SHOTS_FPS + "-title.png" });
+        console.log("  shot " + SHOTS_FPS + "-title.png");
+      }
+      await tap(page, "mode-td");
+      check("fps: switching back to td persists", (await api(page, "window.__CJCD.getMode()")) === "td");
+      check("fps: mode picker no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+
+    // 2. FPS movement, shooting ground & flying pests, mid-wave towers + upgrades, shop & gun upgrades
+    {
+      const { page, errs } = await open(844, 390);
+      await tap(page, "mode-fps");
+      await tap(page, "new-game"); await sleep(200);
+      await tap(page, "skip-intro"); await tap(page, "skip-joe");
+      await tap(page, "strain-sativa");
+      await sleep(300);
+      check("fps: 3D canvas mounted", await has(page, "fps-canvas"));
+      check("fps: HUD & crosshair visible", (await has(page, "fps-hud-stats")) && (await has(page, "fps-crosshair")));
+      let f = await api(page, "window.__CJCD.getFps()");
+      check("fps: WebGL renderer active", f.webglOk === true, JSON.stringify(f.webglOk));
+      check("fps: sativa strain boosts move & rof", f.perks.moveMul >= 1.2 && f.perks.rofMul >= 1.2, JSON.stringify(f.perks));
+
+      // Movement via virtual controller left stick
+      const x0 = f.x, z0 = f.z;
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0.8, -0.8, 0, 0], buttons: {} })");
+      for (let i = 0; i < 10; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps: left stick moves player", Math.hypot(f.x - x0, f.z - z0) > 0.5, "dx=" + (f.x - x0).toFixed(2) + " dz=" + (f.z - z0).toFixed(2));
+      check("fps: controller badge shows when pad connected", await has(page, "fps-pad-badge"));
+      await api(page, "window.__CJCD.setVirtualPad(null)");
+
+      // Start wave & shoot ground pest + flying pest
+      await api(page, "window.__CJCD.startWave()");
+      await api(page, "window.__CJCD.spawn('mite', 1)");
+      let dbg = await api(page, "window.__CJCD.dbg()");
+      const mite = dbg.enemies.find((e) => e.kind === "mite");
+      await api(page, "window.__CJCD.fpsAimAtEnemy(" + mite.id + ")");
+      const gShot = await api(page, "window.__CJCD.fpsShoot()");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps: gun hits & kills ground pest", gShot.hits >= 1 && f.groundKillsByGun >= 1, JSON.stringify({ gShot, ground: f.groundKillsByGun }));
+
+      // Spawn flying pest (gnat) and shoot it out of the sky
+      await api(page, "window.__CJCD.spawn('gnat', 1)");
+      dbg = await api(page, "window.__CJCD.dbg()");
+      const gnat = dbg.enemies.find((e) => e.kind === "gnat");
+      for (let k = 0; k < 4; k++) {
+        const ok = await api(page, "window.__CJCD.fpsAimAtEnemy(" + gnat.id + ")");
+        if (!ok) break;
+        await api(page, "window.__CJCD.fpsShoot()");
+      }
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps: gun hits & kills flying pest", f.flyerKillsByGun >= 1, JSON.stringify({ flyers: f.flyerKillsByGun }));
+
+      // Place & upgrade tower DURING active combat (waving === true)
+      await api(page, "window.__CJCD.cash(2500)");
+      await api(page, "window.__CJCD.fpsAim(30, 20, Math.PI/2, -0.35)");
+      await api(page, "window.__CJCD.fpsSelectTower('ladybug')");
+      const placedOk = await api(page, "window.__CJCD.fpsPlaceTower()");
+      let g = await api(page, "window.__CJCD.get()");
+      check("fps: tower placed mid-wave", placedOk === true && g.waving === true && g.towers === 1, JSON.stringify({ placedOk, g }));
+      dbg = await api(page, "window.__CJCD.dbg()");
+      const twId = dbg.towers[0].id;
+      const upA = await api(page, "window.__CJCD.fpsUpgradeTower(" + twId + ", 0)");
+      const upB = await api(page, "window.__CJCD.fpsUpgradeTower(" + twId + ", 1)");
+      dbg = await api(page, "window.__CJCD.dbg()");
+      check("fps: tower upgraded A+B mid-wave", upA && upB && dbg.towers[0].a === 1 && dbg.towers[0].b === 1);
+
+      // Shop UI + Gun upgrades + Supplies
+      await tap(page, "fps-shop-btn");
+      check("fps: shop modal opens", await has(page, "fps-shop"));
+      if (SHOTS_FPS) {
+        await page.screenshot({ path: SHOTS_FPS + "-shop.png" });
+        console.log("  shot " + SHOTS_FPS + "-shop.png");
+      }
+      await tap(page, "buy-gun-damage");
+      await tap(page, "buy-gun-rof");
+      await tap(page, "buy-gun-spread");
+      await tap(page, "buy-gun-scope");
+      await tap(page, "buy-gun-sap");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps: all 5 gun upgrades work from shop", f.gun.damage === 1 && f.gun.rof === 1 && f.gun.spread === 1 && f.gun.scope === 1 && f.gun.sap === 1, JSON.stringify(f.gun));
+      await tap(page, "shop-tab-supplies");
+      await api(page, "window.__CJCD.lives(70)");
+      await tap(page, "buy-fertilizer");
+      await tap(page, "buy-overdrive");
+      g = await api(page, "window.__CJCD.get()");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps: shop supplies heal plant & activate overdrive", g.lives === 85 && f.overdriveT > 10, JSON.stringify({ lives: g.lives, ov: f.overdriveT }));
+      await tap(page, "fps-shop-close");
+
+      // Capture combat screenshot with pests, towers, and rifle viewmodel
+      if (SHOTS_FPS) {
+        await api(page, "window.__CJCD.fpsAim(34, 21, Math.PI/2, -0.06)");
+        await api(page, "window.__CJCD.fpsSelectTower('scarecrow')");
+        await api(page, "window.__CJCD.fpsPlaceTower()");
+        await api(page, "window.__CJCD.fpsAim(38, 20.5, Math.PI/2, -0.03)");
+        await api(page, "window.__CJCD.spawn('mite', 4)");
+        await api(page, "window.__CJCD.spawn('beetle', 2)");
+        await api(page, "window.__CJCD.spawn('gnat', 3)");
+        for (let i = 0; i < 12; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+        await sleep(300);
+        await page.screenshot({ path: SHOTS_FPS + "-combat.png" });
+        console.log("  shot " + SHOTS_FPS + "-combat.png");
+      }
+
+      // Save & reload FPS run keeps mode & gun upgrades
+      const fpsCode = await api(page, "window.__CJCD.save()");
+      await api(page, "window.__CJCD.load(" + JSON.stringify(fpsCode) + ")");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps: save round-trip keeps fps mode & gun upgrades", f.mode === "fps" && f.gun.damage === 1 && f.gun.scope === 1, JSON.stringify(f.gun));
+
+      // Controller buttons: Y opens shop, B closes shop, RB equips tower
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0,0,0,0], buttons: { 3: 1 } })");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      await sleep(120);
+      check("fps: Xbox Y button opens shop", await has(page, "fps-shop"));
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0,0,0,0], buttons: { 1: 1 } })");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      await sleep(120);
+      check("fps: Xbox B button closes shop", !(await has(page, "fps-shop")));
+      await api(page, "window.__CJCD.setVirtualPad(null)");
+
+      check("fps: combat & shop no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+
+    // 3. Right-stick look (deadzone, response curve, H/V sensitivity, invert Y, smoothing) + settings persistence
+    {
+      const { page, errs } = await open(844, 390);
+      await tap(page, "mode-fps");
+      await tap(page, "new-game"); await sleep(200);
+      await tap(page, "skip-intro"); await tap(page, "skip-joe");
+      await tap(page, "strain-indica");
+      await sleep(250);
+      const gInd = await api(page, "window.__CJCD.get()");
+      const fInd = await api(page, "window.__CJCD.getFps()");
+      check("fps: indica strain grants +20 max lives & heavy damage", gInd.lives === 120 && fInd.perks.dmgMul >= 1.3 && fInd.perks.calmSlow > 0, JSON.stringify({ lives: gInd.lives, perks: fInd.perks }));
+
+      // Deadzone: tiny stick input (0.08 < 0.14) does NOT drift camera
+      await api(page, "window.__CJCD.setLook({ sensX: 1.0, sensY: 1.0, invertY: false, smoothing: 0, deadzone: 0.15 })");
+      await api(page, "window.__CJCD.fpsAim(35, 20, 1.0, 0.0)");
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0, 0, 0.08, 0.06], buttons: {} })");
+      for (let i = 0; i < 6; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      let fl = await api(page, "window.__CJCD.getFps()");
+      check("fps: right-stick deadzone prevents drift", Math.abs(fl.yaw - 1.0) < 1e-4 && Math.abs(fl.pitch) < 1e-4, JSON.stringify({ yaw: fl.yaw, pitch: fl.pitch }));
+
+      // Right-stick look right + up with low vs high sensX
+      await api(page, "window.__CJCD.setLook({ sensX: 0.6, sensY: 1.0, invertY: false, smoothing: 0, deadzone: 0.14 })");
+      await api(page, "window.__CJCD.fpsAim(35, 20, 1.0, 0.0)");
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0, 0, 0.7, -0.5], buttons: {} })");
+      for (let i = 0; i < 4; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      const lowSens = await api(page, "window.__CJCD.getFps()");
+
+      await api(page, "window.__CJCD.setLook({ sensX: 2.2, sensY: 1.0, invertY: false, smoothing: 0, deadzone: 0.14 })");
+      await api(page, "window.__CJCD.fpsAim(35, 20, 1.0, 0.0)");
+      for (let i = 0; i < 4; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      const highSens = await api(page, "window.__CJCD.getFps()");
+      check("fps: right-stick look moves yaw/pitch & sensX scales speed", lowSens.yaw < 1.0 && lowSens.pitch > 0 && (1.0 - highSens.yaw) > (1.0 - lowSens.yaw) * 2.5, JSON.stringify({ lowYaw: lowSens.yaw, highYaw: highSens.yaw, pitch: lowSens.pitch }));
+
+      // Invert Y flips vertical direction
+      await api(page, "window.__CJCD.setLook({ sensX: 1.0, sensY: 1.8, invertY: true, smoothing: 0, deadzone: 0.14 })");
+      await api(page, "window.__CJCD.fpsAim(35, 20, 1.0, 0.0)");
+      for (let i = 0; i < 4; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      const invRes = await api(page, "window.__CJCD.getFps()");
+      check("fps: invertY flips right-stick pitch direction", invRes.pitch < -0.1, JSON.stringify({ invPitch: invRes.pitch }));
+
+      // Look smoothing buffers initial acceleration vs immediate (smoothing=0)
+      const smCheck = await api(page, `(() => {
+        const C = window.__CJCD;
+        C.setLook({ sensX: 1.5, sensY: 1.0, invertY: false, smoothing: 0.65, deadzone: 0.14 });
+        C.setVirtualPad({ connected: true, axes: [0, 0, 0, 0], buttons: {} });
+        for (let i = 0; i < 20; i++) C.fpsStep(0.05);
+        C.fpsAim(35, 20, 1.0, 0.0);
+        C.setVirtualPad({ connected: true, axes: [0, 0, 1.0, 0], buttons: {} });
+        C.fpsStep(0.016);
+        const sm = Math.abs(1.0 - C.getFps().yaw);
+        C.setLook({ sensX: 1.5, sensY: 1.0, invertY: false, smoothing: 0, deadzone: 0.14 });
+        C.fpsAim(35, 20, 1.0, 0.0);
+        C.fpsStep(0.016);
+        const raw = Math.abs(1.0 - C.getFps().yaw);
+        return { sm, raw };
+      })()`);
+      check("fps: look smoothing buffers initial stick turn", smCheck.sm > 0 && smCheck.sm < smCheck.raw, JSON.stringify(smCheck));
+      await api(page, "window.__CJCD.setVirtualPad(null)");
+
+      // Look modal UI & settings persistence across reload
+      await api(page, "window.__CJCD.setLook({ sensX: 1.75, sensY: 1.35, invertY: true, smoothing: 0.45, deadzone: 0.19 })");
+      await tap(page, "fps-look-btn");
+      check("fps: look settings modal opens", await has(page, "fps-look-modal"));
+      if (SHOTS_FPS) {
+        await page.screenshot({ path: SHOTS_FPS + "-look.png" });
+        console.log("  shot " + SHOTS_FPS + "-look.png");
+      }
+      await page.reload({ waitUntil: "networkidle0" });
+      const persisted = await api(page, "window.__CJCD.getLook()");
+      check("fps: look settings persist across reload", Math.abs(persisted.sensX - 1.75) < 0.01 && Math.abs(persisted.sensY - 1.35) < 0.01 && persisted.invertY === true && Math.abs(persisted.smoothing - 0.45) < 0.01 && Math.abs(persisted.deadzone - 0.19) < 0.01, JSON.stringify(persisted));
+      check("fps: look tests no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+
+    // 4. Ruderalis (Hybrid) strain discount + Loading old legacy save without mode/gun
+    {
+      const { page, errs } = await open(844, 390);
+      await tap(page, "mode-fps");
+      await tap(page, "new-game"); await sleep(200);
+      await tap(page, "skip-intro"); await tap(page, "skip-joe");
+      await tap(page, "strain-ruderalis");
+      await sleep(200);
+      const fRud = await api(page, "window.__CJCD.getFps()");
+      check("fps: ruderalis (hybrid) grants crit & 15% tower discount", fRud.perks.critBonus >= 0.15 && fRud.perks.towerDiscount >= 0.15, JSON.stringify(fRud.perks));
+      await api(page, "window.__CJCD.cash(500)");
+      await api(page, "window.__CJCD.fpsAim(30, 20, Math.PI/2, -0.35)");
+      await api(page, "window.__CJCD.fpsSelectTower('neem')"); // base $200 -> 15% off = $170
+      await api(page, "window.__CJCD.fpsPlaceTower()");
+      const gAfter = await api(page, "window.__CJCD.get()");
+      check("fps: ruderalis 15% discount applied on tower placement", gAfter.cash === 330, "cash=" + gAfter.cash);
+
+      // Load legacy save code (no mode, no gun fields)
+      const legacy = await api(page, "window.__CJCD.encodeLegacy({ v: 1, mapId: 'johns-south-field', wave: 7, cash: 420, lives: 88, maxLives: 100, won40: false, towers: [{ kind: 'scarecrow', x: 320, y: 340, a: 1, b: 0, tgt: 'first', charges: 0, spent: 555 }], seen: ['mite'], strain: 'sativa', crops: [], planting: false })");
+      const loadRes = await api(page, "window.__CJCD.load(" + JSON.stringify(legacy) + ")");
+      const gLeg = await api(page, "window.__CJCD.get()");
+      const fLeg = await api(page, "window.__CJCD.getFps()");
+      check("fps: legacy save loads cleanly with default gun", loadRes === "ok" && gLeg.wave === 7 && gLeg.cash === 420 && gLeg.towers === 1 && fLeg.gun.damage === 0, JSON.stringify({ loadRes, gLeg, gun: fLeg.gun }));
+      check("fps: ruderalis & legacy save no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
   }
 
   if (SHOTS) {

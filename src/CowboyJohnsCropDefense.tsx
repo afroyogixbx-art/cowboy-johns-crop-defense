@@ -6615,7 +6615,7 @@ export default function CowboyJohnsCropDefense() {
         ref={canvasRef}
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%", opacity: 0.55 }}
       />
-      <div style={{ position: "relative", flex: 1, display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "center", padding: 16, background: "linear-gradient(180deg,rgba(28,20,12,0.2),rgba(28,20,12,0.82))" }}>
+      <div style={{ position: "relative", flex: 1, display: "flex", flexDirection: "column", justifyContent: vp.h < 500 ? "flex-start" : "center", alignItems: "center", padding: vp.h < 500 ? 10 : 16, overflowY: "auto", background: "linear-gradient(180deg,rgba(28,20,12,0.2),rgba(28,20,12,0.82))" }}>
         <div style={{ fontFamily: "Georgia, 'Palatino Linotype', serif", fontSize: "clamp(28px, 8vw, 46px)", fontWeight: 800, textAlign: "center", color: t.text.warning, textShadow: "0 2px 0 #3a2410, 0 8px 24px rgba(0,0,0,0.5)", lineHeight: 1.05 }}>Cowboy John's</div>
         <div style={{ fontFamily: "Georgia, serif", fontSize: "clamp(22px, 7vw, 40px)", fontWeight: 800, textAlign: "center", color: t.text.primary, marginBottom: 8, textShadow: "0 2px 8px #000" }}>Crop Defense</div>
         <div style={{ fontSize: 14, color: t.text.secondary, marginBottom: 18, textAlign: "center" }}>Hold South Field. Don't let the crop wilt.</div>
