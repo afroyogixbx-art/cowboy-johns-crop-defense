@@ -4,26 +4,26 @@ import type { FpsLookSettings } from "./fpsTypes";
 export interface GamepadInputState {
   connected: boolean;
   name: string;
-  /** Browser mapping string ("standard" or ""). */
-  mapping: string;
-  /** True when a non-standard axis layout (right stick on axes 3/4) was detected. */
-  altLayout: boolean;
-  moveX: number;      // -1..1 (left stick X)
-  moveY: number;      // -1..1 (left stick Y, -1 = forward)
-  lookX: number;      // -1..1 (right stick X, curved & deadzoned)
-  lookY: number;      // -1..1 (right stick Y, curved & deadzoned)
-  rawLookX: number;   // -1..1 raw
-  rawLookY: number;   // -1..1 raw
-  shoot: boolean;     // RT
-  aim: boolean;       // LT
-  justA: boolean;     // A (confirm / place / start)
-  justB: boolean;     // B (cancel / back)
-  justX: boolean;     // X (build / interact)
-  justY: boolean;     // Y (shop)
-  justLB: boolean;    // LB (prev tower)
-  justRB: boolean;    // RB (next tower)
-  justStart: boolean; // Start (pause)
-  justView: boolean;  // View/Back (start wave)
+  altAxes: boolean;
+  moveX: number;
+  moveY: number;
+  lookX: number;
+  lookY: number;
+  shoot: boolean;
+  aim: boolean;
+  justA: boolean;
+  justB: boolean;
+  justX: boolean;
+  justY: boolean;
+  justLB: boolean;
+  justRB: boolean;
+  justR3: boolean;
+  justStart: boolean;
+  justView: boolean;
+  justDpadUp: boolean;
+  justDpadDown: boolean;
+  justDpadLeft: boolean;
+  justDpadRight: boolean;
   justDUp: boolean;
   justDDown: boolean;
   justDLeft: boolean;
@@ -31,101 +31,49 @@ export interface GamepadInputState {
 }
 
 export interface VirtualGamepadOverride {
-  connected?: boolean;
-  name?: string;
-  axes?: number[]; // [lx, ly, rx, ry]
+  axes?: number[];
   buttons?: Record<number, boolean | number>;
+  name?: string;
 }
 
-/**
- * Radial deadzone + smooth nonlinear response curve so small right-stick
- * deflections give fine precision without clunky snapping.
- */
 export function applyStickCurve(rawX: number, rawY: number, deadzone: number): { x: number; y: number } {
+  const dz = clampNum(deadzone, 0.04, 0.45);
   const mag = Math.hypot(rawX, rawY);
-  if (mag <= deadzone || mag < 1e-6) return { x: 0, y: 0 };
-  const norm = clampNum((mag - deadzone) / Math.max(0.05, 1 - deadzone), 0, 1);
-  // Smooth hybrid power curve: gentle near center, brisk at full tilt
-  const curved = Math.pow(norm, 1.85);
+  if (mag <= dz) return { x: 0, y: 0 };
+  const norm = clampNum((mag - dz) / (1 - dz), 0, 1);
+  const curved = Math.pow(norm, 1.55);
   const scale = curved / mag;
   return { x: rawX * scale, y: rawY * scale };
 }
 
-/**
- * Frame-rate independent exponential smoothing for look velocity.
- * smoothing = 0 -> immediate; smoothing = 0.75 -> silky buffered motion.
- */
-export function smoothLookVelocity(
-  prevVel: number,
-  targetVel: number,
-  dt: number,
-  smoothing: number,
-): number {
+export function smoothLookVelocity(prevVel: number, targetVel: number, smoothing: number, dt: number): number {
   const s = clampNum(smoothing, 0, 0.85);
   if (s <= 0.001) return targetVel;
-  // Cutoff rate decreases smoothly as smoothing increases
-  const rate = 4 + (1 - s) * 28;
-  const alpha = 1 - Math.exp(-Math.max(0, dt) * rate);
+  const tau = s * 0.21;
+  const alpha = 1 - Math.exp(-Math.max(0.001, dt) / Math.max(0.004, tau));
   return prevVel + (targetVel - prevVel) * alpha;
 }
 
-/** Compute target yaw/pitch angular velocities (rad/s) from curved right-stick input. */
 export function computeLookTargetVel(
   lookX: number,
   lookY: number,
   settings: FpsLookSettings,
   aiming: boolean,
 ): { yawVel: number; pitchVel: number } {
-  const BASE_YAW = 2.65;   // rad/s at sens 1.0 full stick
-  const BASE_PITCH = 1.95; // rad/s at sens 1.0 full stick
   const aimMul = aiming ? 0.52 : 1.0;
+  const baseYawRadPerSec = 2.65;
+  const basePitchRadPerSec = 1.95;
   const ySign = settings.invertY ? 1 : -1;
   return {
-    yawVel: -lookX * BASE_YAW * settings.sensX * aimMul,
-    pitchVel: lookY * ySign * BASE_PITCH * settings.sensY * aimMul,
+    yawVel: -lookX * baseYawRadPerSec * settings.sensX * aimMul,
+    pitchVel: lookY * ySign * basePitchRadPerSec * settings.sensY * aimMul,
   };
 }
 
 export class FpsGamepadPoller {
   private prevBtn: boolean[] = new Array(20).fill(false);
   private virtual: VirtualGamepadOverride | null = null;
-  /** Pads that have sent input since connecting (sticks/buttons seen active). */
   private seenActive = new Set<number>();
-  private altLayoutPads = new Map<number, boolean>();
-  private listenersBound = false;
-  /** Index of the pad that fired gamepadconnected most recently (-1 = none). */
-  private lastConnectedIndex = -1;
-
-  private bindListeners(): void {
-    if (this.listenersBound || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-    this.listenersBound = true;
-    try {
-      window.addEventListener("gamepadconnected", (ev: Event) => {
-        const gp = (ev as GamepadEvent).gamepad;
-        if (gp) this.lastConnectedIndex = gp.index;
-      });
-      window.addEventListener("gamepaddisconnected", (ev: Event) => {
-        const gp = (ev as GamepadEvent).gamepad;
-        if (gp) { this.seenActive.delete(gp.index); this.altLayoutPads.delete(gp.index); }
-        if (gp && gp.index === this.lastConnectedIndex) this.lastConnectedIndex = -1;
-      });
-    } catch { /* ignore */ }
-  }
-
-  /** Pick the gamepad to use: prefer one that has been used, then the most recently connected. */
-  private pickPad(): Gamepad | null {
-    if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return null;
-    let pads: (Gamepad | null)[] = [];
-    try { pads = Array.from(navigator.getGamepads() || []); } catch { return null; }
-    const live = pads.filter((g): g is Gamepad => !!g && g.connected !== false);
-    if (live.length === 0) return null;
-    const used = live.find((g) => this.seenActive.has(g.index));
-    if (used) return used;
-    const recent = live.find((g) => g.index === this.lastConnectedIndex);
-    if (recent) return recent;
-    const xbox = live.find((g) => /xbox|xinput|045e|microsoft/i.test(g.id || ""));
-    return xbox ?? live[0];
-  }
 
   setVirtual(v: VirtualGamepadOverride | null): void {
     this.virtual = v;
@@ -133,61 +81,60 @@ export class FpsGamepadPoller {
 
   poll(deadzone: number): GamepadInputState {
     const out: GamepadInputState = {
-      connected: false,
-      name: "",
-      mapping: "",
-      altLayout: false,
-      moveX: 0,
-      moveY: 0,
-      lookX: 0,
-      lookY: 0,
-      rawLookX: 0,
-      rawLookY: 0,
-      shoot: false,
-      aim: false,
-      justA: false,
-      justB: false,
-      justX: false,
-      justY: false,
-      justLB: false,
-      justRB: false,
-      justStart: false,
-      justView: false,
-      justDUp: false,
-      justDDown: false,
-      justDLeft: false,
-      justDRight: false,
+      connected: false, name: "", altAxes: false,
+      moveX: 0, moveY: 0, lookX: 0, lookY: 0,
+      shoot: false, aim: false,
+      justA: false, justB: false, justX: false, justY: false,
+      justLB: false, justRB: false, justR3: false,
+      justStart: false, justView: false,
+      justDpadUp: false, justDpadDown: false, justDpadLeft: false, justDpadRight: false,
+      justDUp: false, justDDown: false, justDLeft: false, justDRight: false,
     };
 
+    let pad: Gamepad | null = null;
+    if (!this.virtual && typeof navigator !== "undefined" && typeof navigator.getGamepads === "function") {
+      try {
+        const raw = navigator.getGamepads() || [];
+        const live: Gamepad[] = [];
+        for (let i = 0; i < raw.length; i++) {
+          const g = raw[i];
+          if (g && g.connected) live.push(g);
+        }
+        if (live.length > 0) {
+          pad = live.find((g) => this.seenActive.has(g.index))
+            ?? live.find((g) => g.mapping === "standard" && /xbox|xinput|controller|gamepad|wireless/i.test(g.id))
+            ?? live.find((g) => g.mapping === "standard")
+            ?? live[0];
+        }
+      } catch {
+        pad = null;
+      }
+    }
+
     let axes: readonly number[] = [0, 0, 0, 0];
-    this.bindListeners();
     const btnVal = (i: number): number => {
       if (this.virtual) {
         const b = this.virtual.buttons?.[i];
         return typeof b === "number" ? b : b ? 1 : 0;
       }
-      if (!pad) return 0;
+      if (!pad || !pad.buttons[i]) return 0;
       const b = pad.buttons[i];
-      if (!b) return 0;
       return typeof b.value === "number" ? b.value : b.pressed ? 1 : 0;
     };
     const btnPressed = (i: number): boolean => {
       if (this.virtual) return btnVal(i) > 0.5;
-      if (!pad) return false;
+      if (!pad || !pad.buttons[i]) return false;
       const b = pad.buttons[i];
       return !!b && (b.pressed || (typeof b.value === "number" && b.value > 0.5));
     };
 
-    const pad: Gamepad | null = this.virtual ? null : this.pickPad();
-
-    if (this.virtual && this.virtual.connected !== false) {
+    if (this.virtual) {
       out.connected = true;
-      out.name = this.virtual.name ?? "Xbox Wireless Controller (Virtual)";
+      out.name = this.virtual.name || "Xbox Wireless Controller (Virtual)";
       axes = this.virtual.axes ?? [0, 0, 0, 0];
     } else if (pad) {
       out.connected = true;
-      out.name = pad.id || "Xbox Controller";
-      out.mapping = pad.mapping || "";
+      out.name = pad.id || "Gamepad";
       axes = pad.axes;
       for (let i = 0; i < pad.buttons.length; i++) if (btnPressed(i)) { this.seenActive.add(pad.index); break; }
       for (let i = 0; i < axes.length; i++) if (Math.abs(axes[i]) > 0.5 && !(pad.mapping !== "standard" && axes.length >= 6 && (i === 2 || i === 5))) { this.seenActive.add(pad.index); break; }
@@ -200,37 +147,29 @@ export class FpsGamepadPoller {
     const ly = axes[1] ?? 0;
     let rx = axes[2] ?? 0;
     let ry = axes[3] ?? 0;
-    // Non-standard layouts (some Android / Linux drivers): axes 2 and 5 are the triggers,
-    // which rest at -1 (or 0..1), and the right stick is on axes 3 and 4.
     if (pad && pad.mapping !== "standard" && axes.length >= 6) {
       const a2 = axes[2] ?? 0, a5 = axes[5] ?? 0;
-      const trigRest = (v: number): boolean => v < -0.6 || v > 0.6;
-      if (trigRest(a2) && trigRest(a5)) this.altLayoutPads.set(pad.index, true);
-      if (this.altLayoutPads.get(pad.index)) {
+      if (a2 < -0.7 || a5 < -0.7 || (axes.length >= 8 && Math.abs(axes[2]) > 0.85)) {
+        out.altAxes = true;
         rx = axes[3] ?? 0;
         ry = axes[4] ?? 0;
-        out.altLayout = true;
       }
     }
 
-    const mv = applyStickCurve(lx, ly, Math.min(0.18, deadzone));
-    out.moveX = mv.x;
-    out.moveY = mv.y;
+    const move = applyStickCurve(lx, ly, deadzone);
+    const look = applyStickCurve(rx, ry, deadzone);
+    out.moveX = move.x;
+    out.moveY = move.y;
+    out.lookX = look.x;
+    out.lookY = look.y;
 
-    out.rawLookX = rx;
-    out.rawLookY = ry;
-    const lk = applyStickCurve(rx, ry, deadzone);
-    out.lookX = lk.x;
-    out.lookY = lk.y;
-
-    // Standard Xbox mapping:
-    // 0: A, 1: B, 2: X, 3: Y, 4: LB, 5: RB, 6: LT, 7: RT, 8: View, 9: Menu/Start
-    // 12: D-Up, 13: D-Down, 14: D-Left, 15: D-Right
-    out.aim = btnVal(6) > 0.25;
-    out.shoot = btnVal(7) > 0.25;
+    const ltAxis = out.altAxes ? ((axes[2] ?? -1) + 1) * 0.5 : 0;
+    const rtAxis = out.altAxes ? ((axes[5] ?? -1) + 1) * 0.5 : 0;
+    out.aim = btnVal(6) > 0.25 || ltAxis > 0.3;
+    out.shoot = btnVal(7) > 0.25 || rtAxis > 0.3;
 
     const edge = (idx: number): boolean => {
-      const now = btnVal(idx) > 0.5;
+      const now = btnPressed(idx);
       const was = this.prevBtn[idx] ?? false;
       this.prevBtn[idx] = now;
       return now && !was;
@@ -244,31 +183,27 @@ export class FpsGamepadPoller {
     out.justRB = edge(5);
     out.justView = edge(8);
     out.justStart = edge(9);
-    out.justDUp = edge(12);
-    out.justDDown = edge(13);
-    out.justDLeft = edge(14);
-    out.justDRight = edge(15);
+    out.justR3 = edge(11);
+    out.justDpadUp = edge(12);
+    out.justDpadDown = edge(13);
+    out.justDpadLeft = edge(14);
+    out.justDpadRight = edge(15);
 
-    // Non-standard pads may expose the D-pad as a hat on axes 6/7 (or 9/10) instead of buttons 12-15.
-    if (pad && pad.mapping !== "standard" && pad.buttons.length < 16) {
-      let hx = 0, hy = 0;
-      if (axes.length >= 8) { hx = axes[6] ?? 0; hy = axes[7] ?? 0; }
-      else if (axes.length >= 10) { hx = axes[9] ?? 0; hy = axes[10] ?? 0; }
-      const hat = (slot: number, on: boolean): boolean => {
+    if (out.altAxes && axes.length >= 8) {
+      const hx = axes[6] ?? 0, hy = axes[7] ?? 0;
+      const edgeHat = (slot: number, active: boolean): boolean => {
         const was = this.prevBtn[slot] ?? false;
-        this.prevBtn[slot] = on;
-        return on && !was;
+        this.prevBtn[slot] = active;
+        return active && !was;
       };
-      out.justDLeft = hat(16, hx < -0.5) || out.justDLeft;
-      out.justDRight = hat(17, hx > 0.5) || out.justDRight;
-      out.justDUp = hat(18, hy < -0.5) || out.justDUp;
-      out.justDDown = hat(19, hy > 0.5) || out.justDDown;
+      if (edgeHat(16, hy < -0.5)) out.justDpadUp = true;
+      if (edgeHat(17, hy > 0.5)) out.justDpadDown = true;
+      if (edgeHat(18, hx < -0.5)) out.justDpadLeft = true;
+      if (edgeHat(19, hx > 0.5)) out.justDpadRight = true;
     }
-    // Non-standard pads with triggers on axes 2/5: a trigger resting at -1 reads pushed as it rises toward +1.
-    if (pad && out.altLayout && axes.length >= 6) {
-      out.aim = out.aim || (axes[2] ?? -1) > -0.4;
-      out.shoot = out.shoot || (axes[5] ?? -1) > -0.4;
-    }
+
+    out.justDUp = out.justDpadUp; out.justDDown = out.justDpadDown;
+    out.justDLeft = out.justDpadLeft; out.justDRight = out.justDpadRight;
     return out;
   }
 }

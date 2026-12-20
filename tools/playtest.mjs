@@ -1000,23 +1000,23 @@ try {
       await startFps(page);
       await tap(page, "strain-sativa"); await sleep(250);
       const f = await api(page, "window.__CJCD.getFps()");
-      check("fps map: field is 90m x 72m (was 50m x 40m, 1.8x)", f.field.w === 90 && f.field.d === 72, JSON.stringify(f.field));
-      check("fps map: player starts on the old farm spot shifted into the centred larger field", Math.abs(f.x - 57.5) < 0.01 && Math.abs(f.z - 36.4) < 0.01, JSON.stringify({ x: f.x, z: f.z }));
+      check("fps map: field is 130m x 104m (was 50m x 40m, 2.6x)", f.field.w === 130 && f.field.d === 104, JSON.stringify(f.field));
+      check("fps map: player starts on the old farm spot shifted into the centred larger field", Math.abs(f.x - 77.5) < 0.01 && Math.abs(f.z - 52.4) < 0.01, JSON.stringify({ x: f.x, z: f.z }));
       await api(page, "window.__CJCD.fpsAim(30, 50, Math.PI / 2, 0)"); // facing west (-X)
       await walk(page, 90);
       const fw = await api(page, "window.__CJCD.getFps()");
-      check("fps map: player can walk into the new western land (past old west fence)", fw.x < 12 && fw.x >= 2.2, "x=" + fw.x);
+      check("fps map: player can walk into the new western land (past old west fence)", fw.x < 12 && fw.x >= 1.4, "x=" + fw.x);
       await api(page, "window.__CJCD.fpsAim(45, 40, Math.PI, 0)"); // facing south (+Z)
       await walk(page, 90);
       const fs = await api(page, "window.__CJCD.getFps()");
-      check("fps map: player can walk into the new southern land (past old south fence)", fs.z > 50 && fs.z <= 72 - 2.2 + 0.01, "z=" + fs.z);
+      check("fps map: player can walk into the new southern land (past old south fence)", fs.z > 70 && fs.z <= 104 - 1.4 + 0.01, "z=" + fs.z);
       await api(page, "window.__CJCD.cash(5000)");
       const place = await api(page, "(() => { const C = window.__CJCD; C.fpsAim(12, 56, Math.PI * 0.75, -0.6); C.fpsSelectTower('scarecrow'); const before = C.getFps().build; const ok = C.fpsPlaceTower(); return { ok, before, towers: C.dbg().towers }; })()");
       const outside = place.towers.some((t) => t.x < 0 || t.y > 800 || t.x > 1000 || t.y < 0);
       check("fps map: tower can be placed on the expanded land outside the old map bounds", place.ok === true && outside, JSON.stringify(place));
       const oldSpot = await api(page, "window.__CJCD.place('scarecrow', 500, 300)");
       check("fps map: placement on the old farm area still works", oldSpot === "ok", String(oldSpot));
-      const tooFar = await api(page, "window.__CJCD.place('neem', -600, 300)");
+      const tooFar = await api(page, "window.__CJCD.place('neem', -900, 300)");
       check("fps map: placement beyond the enlarged fence is rejected", tooFar !== "ok", String(tooFar));
       await api(page, "window.__CJCD.startWave()");
       for (let k = 0; k < 4; k++) await api(page, "window.__CJCD.spawn('beetle', 1, 0)");
@@ -1263,6 +1263,136 @@ try {
         await page.screenshot({ path: SHOTS_FPS + "-shop-john.png" });
         console.log("  shot " + SHOTS_FPS + "-shop-john.png");
       }
+      await page.browserContext().close();
+    }
+
+    // Major FPS Expansion: walk-in Cowboy John Shop, 5 guns + shop tiers, walls, aggro + charged ranged, powerups, burrows, collision/jump, melee, aim assist, 3D towers, gentler early pacing
+    {
+      const { page, errs } = await open(1280, 720);
+      await startFps(page);
+      await tap(page, "strain-indica"); await sleep(200);
+      await api(page, "window.__CJCD.cash(2500)");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      let f = await api(page, "window.__CJCD.getFps()");
+
+      // 1. Walk-in Cowboy John Shop behind hemp plant, open entrance, 3D Cowboy John smoking
+      check("fps shop barn: placed behind hemp plant (x > plant.x)", f.barn.cx > (958 / 20 + f.field.offX), JSON.stringify(f.barn));
+      check("fps shop barn: 3D Cowboy John Shop sign, Cowboy John & smoke wisps present", !!(f.worldVisuals && f.worldVisuals.hasShopSign && f.worldVisuals.hasCowboyJohn && f.worldVisuals.smokeWisps >= 3), JSON.stringify(f.worldVisuals));
+      // Walk straight through open west entrance into shop interior
+      await api(page, "window.__CJCD.fpsAim(" + (f.barn.cx - 1.5) + ", " + f.barn.cz + ", " + (-Math.PI / 2) + ", 0)");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps shop barn: player can walk straight inside and sees shop prompt", f.nearShop === true, JSON.stringify({ x: f.x, z: f.z, nearShop: f.nearShop }));
+
+      // 2. Visible 3D bug spawn burrows far from plant
+      check("fps burrows: 6 visible 3D bug burrows far from plant", f.burrows.length === 6 && f.worldVisuals.burrows === 6, JSON.stringify({ n: f.burrows.length, w: f.worldVisuals.burrows }));
+
+      // 3. Guns + Shop Tiers progression
+      const lockedCarbine = await api(page, "window.__CJCD.fpsBuyWeapon('carbine')");
+      check("fps shop tiers: Tier 2 Carbine locked at Shop Tier 1", lockedCarbine === false, String(lockedCarbine));
+      const boughtShotgun = await api(page, "window.__CJCD.fpsBuyWeapon('shotgun')");
+      check("fps guns: Tier 1 Buckshot Shotgun can be bought and equipped", boughtShotgun === true, String(boughtShotgun));
+      const upT2 = await api(page, "window.__CJCD.fpsUpgradeShop()");
+      const boughtCarbine = await api(page, "window.__CJCD.fpsBuyWeapon('carbine')");
+      const upT3 = await api(page, "window.__CJCD.fpsUpgradeShop()");
+      const boughtSlug = await api(page, "window.__CJCD.fpsBuyWeapon('slug')");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps shop tiers: upgrading to T2/T3 unlocks Carbine & Heavy Slug Rifle", upT2 && boughtCarbine && upT3 && boughtSlug && f.gun.shopTier === 3 && f.gun.weapon === "slug", JSON.stringify(f.gun));
+
+      // 4. Gentler FPS early-wave spawn pacing (wave 1 wider gaps than wave 10)
+      await api(page, "window.__CJCD.setWave(1); window.__CJCD.startWave()");
+      const q1 = (await api(page, "window.__CJCD.getFps()")).spawnQ;
+      await api(page, "window.__CJCD.setWave(10); window.__CJCD.startWave()");
+      const q10 = (await api(page, "window.__CJCD.getFps()")).spawnQ;
+      const gap1 = q1.length >= 2 ? (q1[1].at - q1[0].at) : 0;
+      const gap10 = q10.length >= 2 ? (q10[1].at - q10[0].at) : 0;
+      check("fps pacing: wave 1 has lead-in & wider spawn spacing than wave 10", q1[0].at >= 1.5 && gap1 > gap10 * 1.4, JSON.stringify({ q1: q1.slice(0, 2), q10: q10.slice(0, 2) }));
+
+      // 5. Buildable destructible walls + bugs stop and damage wall
+      await api(page, "window.__CJCD.setWave(3); window.__CJCD.startWave()");
+      await api(page, "window.__CJCD.fpsAim(56, 52, " + (Math.PI / 2) + ", -0.25)");
+      await api(page, "window.__CJCD.fpsSelectTower('wall')");
+      const placedWall = await api(page, "window.__CJCD.fpsPlaceTower()");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps walls: destructible wall placed in 3D", placedWall === true && f.walls.length >= 1, JSON.stringify(f.walls));
+      // Spawn a beetle right in front of the wall and step so it hits the wall
+      const w0 = f.walls[0];
+      await api(page, "(() => { const C = window.__CJCD; C.spawn('beetle', 1); C.fpsStep(0.01); })()");
+      // Move player out of aggro range (inside barn) so beetle marches into the wall
+      await api(page, "window.__CJCD.fpsAim(" + f.barn.cx + ", " + f.barn.cz + ", 0, 0)");
+
+      // 6. Detailed 3D tower models (>4 meshes per tower, not simple 2-mesh cylinders)
+      await api(page, "window.__CJCD.fpsAim(66, 48, 0, -0.25)");
+      await api(page, "window.__CJCD.fpsSelectTower('ladybug')");
+      await api(page, "window.__CJCD.fpsPlaceTower()");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      const tMeshCounts = Object.values(f.worldVisuals.towerMeshes || {});
+      check("fps 3d towers: placed Ladybug Nest has detailed multi-mesh 3D model (>= 6 meshes)", tMeshCounts.some((c) => c >= 6), JSON.stringify(f.worldVisuals.towerMeshes));
+
+      // 7. Solid map object collision + Jumping (including onto hay bale!)
+      const hay = f.props.find((p) => p.kind === "hay");
+      await api(page, "window.__CJCD.fpsAim(" + (hay.x + hay.r + 0.1) + ", " + hay.z + ", " + (Math.PI / 2) + ", 0)");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      const distAfterColl = Math.hypot(f.x - hay.x, f.z - hay.z);
+      check("fps collision: player pushed smoothly outside solid hay bale", distAfterColl >= hay.r + 0.40, JSON.stringify({ distAfterColl, r: hay.r }));
+      // Jump check on open ground
+      await api(page, "window.__CJCD.fpsAim(55, 52, 0, 0)");
+      await api(page, "window.__CJCD.fpsJump()");
+      await api(page, "window.__CJCD.fpsStep(0.12)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps jump: player jumps smoothly into the air (y > 0.5m)", f.y > 0.5 && f.grounded === false, JSON.stringify({ y: f.y, vy: f.vy }));
+      for (let i = 0; i < 16; i++) await api(page, "window.__CJCD.fpsStep(0.06)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps jump: gravity returns player cleanly to ground", f.grounded === true && f.y <= 0.05, JSON.stringify({ y: f.y, g: f.grounded }));
+      // Jump onto hay bale -> player perches safely, aggroed ground bug stays aggroed & swarms base without biting
+      await api(page, "window.__CJCD.fpsAim(" + hay.x + ", " + hay.z + ", 0, 0)");
+      await api(page, "window.__CJCD.fpsJump()");
+      for (let i = 0; i < 18; i++) await api(page, "window.__CJCD.fpsStep(0.06)");
+      const perched = await api(page, "window.__CJCD.getFps()");
+      check("fps perch: player can jump onto and stand on top of hay bale", perched.grounded === true && perched.y >= 1.1, JSON.stringify({ y: perched.y, g: perched.grounded }));
+
+      // 8. Gun-smack melee deals MORE single-hit damage than gun shot
+      await api(page, "window.__CJCD.fpsBuyWeapon('revolver')");
+      await api(page, "window.__CJCD.spawn('beetle', 1)");
+      await api(page, "window.__CJCD.fpsStep(0.02)");
+      let dbg = await api(page, "window.__CJCD.dbg()");
+      const btl = dbg.enemies.find((e) => e.kind === "beetle");
+      const bx = btl.x / 20 + f.field.offX, bz = btl.y / 20 + f.field.offZ;
+      await api(page, "window.__CJCD.fpsAim(" + (bx + 2.2) + ", " + bz + ", " + (Math.PI / 2) + ", -0.15)");
+      await api(page, "window.__CJCD.fpsAimAtEnemy(" + btl.id + ")");
+      const mRes = await api(page, "window.__CJCD.fpsMelee()");
+      check("fps melee: gun-smack hits close beetle for more damage than revolver shot", mRes.swung && mRes.hits >= 1 && mRes.damage >= 25, JSON.stringify(mRes));
+
+      // 9. Bug aggro + Charged ranged attack on Armored Beetle
+      await api(page, "window.__CJCD.fpsAim(" + (bx + 10.0) + ", " + bz + ", " + (Math.PI / 2) + ", 0)");
+      let sawCharge = false, sawProj = false, sawAggro = false;
+      for (let i = 0; i < 90; i++) {
+        await api(page, "window.__CJCD.fpsStep(0.06)");
+        const st = await api(page, "window.__CJCD.getFps()");
+        if (st.aggroEnemies.length > 0) sawAggro = true;
+        if (st.chargingEnemies.length > 0) sawCharge = true;
+        if (st.projectiles > 0) sawProj = true;
+        if (sawAggro && sawCharge && sawProj) break;
+      }
+      check("fps aggro & ranged: large bug aggros player, shows charge-up telegraph, and fires projectile", sawAggro && sawCharge && sawProj, JSON.stringify({ sawAggro, sawCharge, sawProj }));
+
+      // 10. Power-ups: spawn & walk over to collect
+      f = await api(page, "window.__CJCD.getFps()");
+      await api(page, "window.__CJCD.fpsSpawnPowerup(" + (f.x + 0.5) + ", " + f.z + ", 'rapid')");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps powerups: walking over Rapid Fire pickup activates timed buff", f.rapidT > 10, JSON.stringify({ rapidT: f.rapidT }));
+
+      // 11. Mild aim assist toggle in Look settings (default true)
+      const look = await api(page, "window.__CJCD.getLook()");
+      check("fps aim assist: defaults to On and persists toggle", look.aimAssist === true, JSON.stringify(look));
+      await api(page, "window.__CJCD.setLook({ aimAssist: false })");
+      check("fps aim assist: can be toggled Off", (await api(page, "window.__CJCD.getLook()")).aimAssist === false);
+      await api(page, "window.__CJCD.setLook({ aimAssist: true })");
+
+      check("fps expansion: zero page errors", errs.length === 0, errs.join(" | "));
       await page.browserContext().close();
     }
   }

@@ -79,6 +79,7 @@ export interface PestModelRig {
   legSpeed: number;
   bobAmp: number;
   bobSpeed: number;
+  chargeOrb?: THREE.Mesh;
   animPhase: number;
 }
 
@@ -949,20 +950,48 @@ function buildJoe(): PestModelRig {
 }
 
 export function buildPestModel(kind: string, flying: boolean): PestModelRig {
+  let rig: PestModelRig;
   switch (kind) {
-    case "mite": return buildMite();
-    case "aphid": return buildAphid();
-    case "beetle": return buildBeetle();
-    case "caterpillar": return buildCaterpillar();
-    case "inchworm": return buildInchworm();
-    case "gnat": return buildGnat();
-    case "mildew": return buildMildew();
-    case "queen": return buildQueen();
-    case "locust": return buildLocust();
-    case "king": return buildKing();
-    case "joe": return buildJoe();
-    default: return buildMite();
+    case "mite": rig = buildMite(); break;
+    case "aphid": rig = buildAphid(); break;
+    case "beetle": rig = buildBeetle(); break;
+    case "caterpillar": rig = buildCaterpillar(); break;
+    case "inchworm": rig = buildInchworm(); break;
+    case "gnat": rig = buildGnat(); break;
+    case "mildew": rig = buildMildew(); break;
+    case "queen": rig = buildQueen(); break;
+    case "locust": rig = buildLocust(); break;
+    case "king": rig = buildKing(); break;
+    case "joe": rig = buildJoe(); break;
+    default: rig = buildMite(); break;
   }
+  if (kind === "beetle" || kind === "queen" || kind === "king" || kind === "joe") {
+    const col = kind === "beetle" ? "#4ae8ff" : kind === "queen" ? "#ff4080" : "#b8ff38";
+    const orbMat = new THREE.MeshStandardMaterial({
+      color: col,
+      emissive: new THREE.Color(col),
+      emissiveIntensity: 2.2,
+      roughness: 0.15,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.92,
+    });
+    const orb = new THREE.Mesh(geos().sphereLow, orbMat);
+    orb.position.set(0, kind === "joe" ? 0.35 : 0.08, kind === "joe" ? 0.42 : 0.68);
+    orb.scale.set(0.01, 0.01, 0.01);
+    orb.visible = false;
+    rig.body.add(orb);
+    rig.chargeOrb = orb;
+    rig.materials.push({
+      mat: orbMat,
+      baseEmissive: orbMat.emissive.clone(),
+      baseEmissiveIntensity: 2.2,
+      baseOpacity: 0.92,
+      alwaysTransparent: true,
+      isEye: true,
+    });
+  }
+  return rig;
 }
 
 /**
@@ -974,19 +1003,32 @@ export function animatePestModel(
   rig: PestModelRig,
   time: number,
   seed: number,
-  opts: { hurt: boolean; camoHidden: boolean; moving: boolean; slowFactor: number },
+  opts: { hurt: boolean; camoHidden: boolean; moving: boolean; slowFactor: number; chargeT?: number },
 ): void {
   const speedMul = (opts.moving ? 1.0 : 0.25) * Math.max(0.35, opts.slowFactor);
   const t = time * speedMul + seed * 1.37;
   rig.animPhase = t;
 
-  // Body bob & subtle side-to-side roll while walking/hovering
+  const chargeT = opts.chargeT ?? 0;
+  // Body bob & subtle side-to-side roll while walking/hovering, plus physical rearing during ranged charge-up
   if (!rig.flying) {
-    rig.body.position.y = rig.bodyBaseY + Math.abs(Math.sin(t * rig.bobSpeed)) * rig.bobAmp;
+    rig.body.position.y = rig.bodyBaseY + Math.abs(Math.sin(t * rig.bobSpeed)) * rig.bobAmp + chargeT * 0.16;
     rig.body.rotation.z = Math.sin(t * rig.bobSpeed * 0.5) * 0.045;
+    rig.body.rotation.x = -chargeT * 0.42;
   } else {
-    rig.body.position.y = Math.sin(t * rig.bobSpeed) * rig.bobAmp;
-    rig.body.rotation.x = 0.08 + Math.sin(t * rig.bobSpeed * 0.6) * 0.06;
+    rig.body.position.y = Math.sin(t * rig.bobSpeed) * rig.bobAmp + chargeT * 0.18;
+    rig.body.rotation.x = 0.08 + Math.sin(t * rig.bobSpeed * 0.6) * 0.06 - chargeT * 0.36;
+  }
+  const swell = chargeT > 0 ? 1 + chargeT * 0.14 + Math.sin(time * 28) * 0.035 : 1;
+  rig.body.scale.set(swell, swell, swell);
+  if (rig.chargeOrb) {
+    if (chargeT > 0.01) {
+      rig.chargeOrb.visible = true;
+      const os = 0.14 + chargeT * 0.44 + Math.sin(time * 32) * 0.05;
+      rig.chargeOrb.scale.set(os, os, os);
+    } else {
+      rig.chargeOrb.visible = false;
+    }
   }
 
   // Walking / striding legs

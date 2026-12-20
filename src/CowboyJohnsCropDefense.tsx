@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef, useCallback, useGrokTheme } from "./grok";
 import type { CSSProperties, ChangeEvent, ReactNode } from "./grok";
-import { DEFAULT_FPS_LOOK, FPS_STRAIN_PERKS, GUN_UPGRADES, normalizeGunState, normalizeLookSettings } from "./fps/fpsTypes";
-import type { FpsGunState, FpsLookSettings, GameMode, GunUpgradeId } from "./fps/fpsTypes";
+import { DEFAULT_FPS_LOOK, FPS_SHOP_TIERS, FPS_STRAIN_PERKS, FPS_WEAPON_MAP, FPS_WEAPONS, GUN_UPGRADES, normalizeGunState, normalizeLookSettings } from "./fps/fpsTypes";
+import type { FpsGunState, FpsLookSettings, FpsPowerupKind, FpsWeaponId, GameMode, GunUpgradeId } from "./fps/fpsTypes";
 import { FpsGamepadPoller } from "./fps/fpsGamepad";
 import type { VirtualGamepadOverride } from "./fps/fpsGamepad";
-import { createFpsState, ensureFpsEnemyMeta, FIELD_D as FPS_FIELD_D, FIELD_W as FPS_FIELD_W, fireFpsGun, FPS_OFF_X, FPS_OFF_Z, FPS_SIM_BOUNDS, getCombinedStrainPerks, gunUpgradeCost, simToFpsX, simToFpsZ, stepPlayerMovementAndLook, updateFpsAimTargets } from "./fps/fpsEngine";
+import { createFpsState, ensureFpsEnemyMeta, FIELD_D as FPS_FIELD_D, FIELD_W as FPS_FIELD_W, fireFpsGun, FPS_BARN, FPS_BURROWS, FPS_OFF_X, FPS_OFF_Z, FPS_PROPS, FPS_SIM_BOUNDS, fpsSpawnGapMul, fpsWaveLeadIn, getCombinedStrainPerks, getWallTierDef, gunUpgradeCost, isGunUpgradeLockedByShopTier, maybeDropPowerup, performFpsMelee, placeFpsWall, simToFpsX, simToFpsZ, spawnFpsPowerup, stepFpsEnemyBehavior, stepFpsPowerups, stepFpsProjectiles, stepPlayerMovementAndLook, updateFpsAimTargets } from "./fps/fpsEngine";
 import type { FpsSimEnemy, FpsState } from "./fps/fpsEngine";
 import { FpsWorldRenderer } from "./fps/fpsRenderer";
 import { FpsHud } from "./fps/fpsHud";
@@ -683,6 +683,21 @@ function takeBlessing(s: Sim, i: number): boolean {
   else if (o.id === "shield") s.bc.shield += BLESS_GIVE.shield;
   else if (o.id === "roots") { s.maxLives += BLESS_GIVE.roots; s.lives = Math.min(s.maxLives, s.lives + BLESS_GIVE.rootsHeal); }
   s.blessOffer = null;
+  if (s.fpsMode) {
+    if (s.fps.gun.shopTier < 3) {
+      s.fps.gun.shopTier = (s.fps.gun.shopTier + 1) as 1 | 2 | 3;
+      s.fps.hintText = "5-Wave Special Unlock: Cowboy John Shop Tier " + s.fps.gun.shopTier + " unlocked free!";
+      s.fps.hintT = 4.2;
+    } else {
+      s.fps.gun.blessingBonusDmg = Number((s.fps.gun.blessingBonusDmg + 0.15).toFixed(2));
+      s.fps.gun.blessingBonusHp += 20;
+      s.fps.player.maxHp = 100 + s.fps.gun.blessingBonusHp;
+      s.fps.player.hp = Math.min(s.fps.player.maxHp, s.fps.player.hp + 30);
+      s.cash += 120;
+      s.fps.hintText = "5-Wave Special Unlock: +15% Gun Damage, +20 Max HP & +$120!";
+      s.fps.hintT = 4.2;
+    }
+  }
   addFloat(s, PLANT.x, PLANT.y - 70, blessTitle(o) + "!", "#f0d060");
   addFx(s, PLANT.x, PLANT.y - 20, "ring", "#f0d060", 44, 0.6);
   s.dirty = true;
@@ -4497,17 +4512,19 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   if (s.fpsMode) {
     // Opening waves are slower in first-person; speed ramps back to normal by wave 8.
     spd *= fpsOpeningSpeed(s.wave);
-    const meta = ensureFpsEnemyMeta(s.fps, e, PLANT.x, PLANT.y);
-    const dx = PLANT.x - e.x, dy = PLANT.y - e.y;
-    const rem = Math.hypot(dx, dy);
-    if (rem <= 28) { leakEnemy(s, e); return; }
-    const stepD = Math.min(rem, spd * dt);
-    const nx = dx / rem, ny = dy / rem;
-    const weave = Math.sin(s.time * (e.flying ? 2.6 : 1.5) + meta.weavePhase) * (e.flying ? 0.24 : 0.08);
-    e.x = clamp(e.x + (nx - ny * weave) * stepD, FPS_SIM_BOUNDS.minX + 6, FPS_SIM_BOUNDS.maxX - 6);
-    e.y = clamp(e.y + (ny + nx * weave) * stepD, FPS_SIM_BOUNDS.minY + 6, FPS_SIM_BOUNDS.maxY - 6);
-    e.ang = Math.atan2(dy, dx);
-    e.dist = clamp((1 - rem / Math.max(80, meta.totalD)) * PLEN, 0, PLEN - 8);
+    const px0 = e.x, py0 = e.y;
+    const outcome = stepFpsEnemyBehavior(
+      s.fps,
+      e as unknown as FpsSimEnemy,
+      spd,
+      dt,
+      s.time,
+      PLANT.x,
+      PLANT.y,
+      () => { s.cash = Math.max(0, s.cash - 35); },
+    );
+    if (outcome === "leak") { leakEnemy(s, e); return; }
+    if (e.x !== px0 || e.y !== py0) e.ang = Math.atan2(e.y - py0, e.x - px0);
   } else {
     e.dist += spd * dt;
     posEnemy(e);
@@ -4528,8 +4545,10 @@ function startWave(s: Sim): boolean {
   if (s.waving || s.screen !== "play" || s.over || s.cut || s.planting || !s.strain || s.blessOffer || s.mutOffer) return false;
   const groups = waveGroups(s.wave);
   s.spawnQ = [];
+  const gapMul = s.fpsMode ? fpsSpawnGapMul(s.wave) : 1;
+  const leadIn = s.fpsMode ? fpsWaveLeadIn(s.wave) : 0;
   for (const g of groups) {
-    for (let i = 0; i < g.n; i++) s.spawnQ.push({ at: g.delay + i * g.gap, kind: g.kind });
+    for (let i = 0; i < g.n; i++) s.spawnQ.push({ at: leadIn + (g.delay + i * g.gap) * gapMul, kind: g.kind });
   }
   s.spawnQ.sort((a, b) => a.at - b.at);
   s.waving = true;
@@ -5410,6 +5429,8 @@ export default function CowboyJohnsCropDefense() {
     touchMoveX: 0,
     touchMoveY: 0,
     touchFire: false,
+    jumpQueued: false,
+    meleeQueued: false,
     dragId: -1,
     lastX: 0,
     lastY: 0,
@@ -5446,35 +5467,64 @@ export default function CowboyJohnsCropDefense() {
     bump({ look: { ...SETTINGS.look } });
   }, [bump]);
 
+  const makeFpsCombatCb = (s: Sim) => ({
+    isCamoDetected: (e: FpsSimEnemy) => {
+      for (const tw of s.towers) {
+        const st = statsFor(tw.kind, tw.a, tw.b);
+        if (st.detectAura > 0 && dist(tw.x, tw.y, e.x, e.y) <= st.detectAura) return true;
+      }
+      return false;
+    },
+    damageEnemy: (e: FpsSimEnemy, raw: number, pierce: number, bonus: number) => {
+      const real = e as unknown as Enemy;
+      const wasAlive = real.hp > 0;
+      applyDmg(s, real, raw, pierce, bonus);
+      if (wasAlive && real.hp <= 0) { killEnemy(s, real, null); return true; }
+      return false;
+    },
+    onHint: (msg: string) => { s.fps.hintText = msg; s.fps.hintT = 2.4; },
+    onEnemyKilled: (e: FpsSimEnemy) => { maybeDropPowerup(s.fps, e); },
+  });
+
   const fpsShootOnce = useCallback((s: Sim): { fired: boolean; hits: number; kills: number } => {
     const perks = getCombinedStrainPerks(s.strain, s.mut);
-    return fireFpsGun(s.fps, s.enemies as unknown as FpsSimEnemy[], perks, s.time, {
-      isCamoDetected: (e) => {
-        for (const tw of s.towers) {
-          const st = statsFor(tw.kind, tw.a, tw.b);
-          if (st.detectAura > 0 && dist(tw.x, tw.y, e.x, e.y) <= st.detectAura) return true;
-        }
-        return false;
-      },
-      damageEnemy: (e, raw, pierce, bonus) => {
-        const real = e as unknown as Enemy;
-        const wasAlive = real.hp > 0;
-        applyDmg(s, real, raw, pierce, bonus);
-        if (wasAlive && real.hp <= 0) { killEnemy(s, real, null); return true; }
-        return false;
-      },
-      onHint: (msg) => { s.fps.hintText = msg; s.fps.hintT = 2.4; },
-    });
+    return fireFpsGun(s.fps, s.enemies as unknown as FpsSimEnemy[], perks, s.time, makeFpsCombatCb(s));
+  }, []);
+
+  const fpsMeleeOnce = useCallback((s: Sim): { swung: boolean; hits: number; kills: number; damage: number } => {
+    const perks = getCombinedStrainPerks(s.strain, s.mut);
+    return performFpsMelee(s.fps, s.enemies as unknown as FpsSimEnemy[], perks, s.time, makeFpsCombatCb(s));
   }, []);
 
   const fpsPlaceNow = useCallback((s: Sim): boolean => {
-    const kind = s.fps.build.towerKind as TowerId | null;
+    const kind = s.fps.build.towerKind;
     if (!s.fps.build.active || !kind) return false;
-    const tw = placeTower(s, kind, s.fps.build.previewX, s.fps.build.previewY);
+    if (kind === "wall") {
+      const def = getWallTierDef(s.fps.gun.shopTier);
+      if (s.cash < def.cost) { s.fps.hintText = "Not enough cash for " + def.name + " ($" + def.cost + ")."; s.fps.hintT = 1.8; return false; }
+      const wx = simToFpsX(s.fps.build.previewX);
+      const wz = simToFpsZ(s.fps.build.previewY);
+      const w = placeFpsWall(s.fps, wx, wz, s.fps.build.previewYaw);
+      if (w) {
+        s.cash -= def.cost;
+        s.fps.build.active = false;
+        s.fps.build.towerKind = null;
+        s.dirty = true;
+        persist(s);
+        toast("Built " + def.name + "!");
+        bump();
+        return true;
+      }
+      s.fps.hintText = "Cannot place wall here.";
+      s.fps.hintT = 1.6;
+      return false;
+    }
+    const tid = kind as TowerId;
+    const tw = placeTower(s, tid, s.fps.build.previewX, s.fps.build.previewY);
     if (tw) {
       s.fps.build.active = false;
       s.fps.build.towerKind = null;
-      toast("Placed " + TDEF[kind].name + "!");
+      toast("Placed " + TDEF[tid].name + "!");
       bump();
       return true;
     }
@@ -5486,7 +5536,7 @@ export default function CowboyJohnsCropDefense() {
   const fpsBuyGun = useCallback((id: GunUpgradeId): boolean => {
     const s = sim.current; if (!s) return false;
     const cost = gunUpgradeCost(s.fps.gun, id);
-    if (cost === null || s.cash < cost) return false;
+    if (cost === null || isGunUpgradeLockedByShopTier(s.fps.gun, id) || s.cash < cost) return false;
     s.cash -= cost;
     s.fps.gun[id] += 1;
     s.dirty = true;
@@ -5496,19 +5546,79 @@ export default function CowboyJohnsCropDefense() {
     return true;
   }, [bump, toast]);
 
-  const fpsBuySupply = useCallback((kind: "fertilizer" | "overdrive"): boolean => {
+  const fpsBuyOrEquipWeapon = useCallback((id: FpsWeaponId): boolean => {
     const s = sim.current; if (!s) return false;
+    const def = FPS_WEAPON_MAP[id];
+    if (!def) return false;
+    if (s.fps.gun.ownedWeapons.includes(id)) {
+      s.fps.gun.weapon = id;
+      persist(s);
+      toast("Equipped " + def.name + "!");
+      bump();
+      return true;
+    }
+    if (def.shopTier > s.fps.gun.shopTier || s.cash < def.cost) return false;
+    s.cash -= def.cost;
+    s.fps.gun.ownedWeapons.push(id);
+    s.fps.gun.weapon = id;
+    s.dirty = true;
+    persist(s);
+    toast("Bought & equipped " + def.name + "!");
+    bump();
+    return true;
+  }, [bump, toast]);
+
+  const fpsCycleWeapon = useCallback((dir: 1 | -1 = 1): void => {
+    const s = sim.current; if (!s) return;
+    const owned = s.fps.gun.ownedWeapons;
+    if (owned.length <= 1) return;
+    const idx = owned.indexOf(s.fps.gun.weapon);
+    const next = owned[(idx + dir + owned.length) % owned.length];
+    s.fps.gun.weapon = next;
+    s.fps.hintText = "Equipped: " + (FPS_WEAPON_MAP[next]?.name ?? next);
+    s.fps.hintT = 1.6;
+    bump();
+  }, [bump]);
+
+  const fpsUpgradeShopTier = useCallback((): boolean => {
+    const s = sim.current; if (!s) return false;
+    const next = FPS_SHOP_TIERS.find((t) => t.tier === s.fps.gun.shopTier + 1);
+    if (!next || s.cash < next.cost) return false;
+    s.cash -= next.cost;
+    s.fps.gun.shopTier = next.tier;
+    s.dirty = true;
+    persist(s);
+    toast("Unlocked " + next.name + "!");
+    bump();
+    return true;
+  }, [bump, toast]);
+
+  const fpsBuySupply = useCallback((kind: "fertilizer" | "overdrive" | "medkit"): boolean => {
+    const s = sim.current; if (!s) return false;
+    const disc = s.fps.gun.shopTier >= 3 ? 0.85 : 1.0;
     if (kind === "fertilizer") {
-      if (s.cash < 120 || s.lives >= s.maxLives) return false;
-      s.cash -= 120;
+      const cost = Math.round(120 * disc);
+      if (s.cash < cost || s.lives >= s.maxLives) return false;
+      s.cash -= cost;
       s.lives = Math.min(s.maxLives, s.lives + 15);
       persist(s);
       toast("+15 Plant HP!");
       bump();
       return true;
     }
-    if (s.cash < 150) return false;
-    s.cash -= 150;
+    if (kind === "medkit") {
+      const cost = Math.round(90 * disc);
+      if (s.cash < cost || s.fps.player.hp >= s.fps.player.maxHp) return false;
+      s.cash -= cost;
+      s.fps.player.hp = Math.min(s.fps.player.maxHp, s.fps.player.hp + 50);
+      persist(s);
+      toast("+50 Player HP!");
+      bump();
+      return true;
+    }
+    const cost = Math.round(150 * disc);
+    if (s.cash < cost) return false;
+    s.cash -= cost;
     s.fps.player.overdriveT = Math.max(s.fps.player.overdriveT, 15);
     persist(s);
     toast("Ammo Overdrive active for 15s!");
@@ -5637,10 +5747,13 @@ export default function CowboyJohnsCropDefense() {
     if (pad.justB) {
       if (fpsModalRef.current.shop || fpsModalRef.current.look || fpsModalRef.current.inspect !== null) {
         setFpsShopOpen(false); setFpsLookOpen(false); setFpsInspectId(null);
+        return;
       } else if (s.fps.build.active) {
         s.fps.build.active = false; s.fps.build.towerKind = null;
+        return;
+      } else {
+        inp.meleeQueued = true;
       }
-      return;
     }
     if (pad.justView && !s.waving && s.strain && !s.john?.modal && !s.blessOffer && !s.mutOffer) {
       startWave(s); bump();
@@ -5652,24 +5765,30 @@ export default function CowboyJohnsCropDefense() {
       return;
     }
 
-    const unlocked = towersFor(s.strain, s.mut);
-    if ((pad.justLB || pad.justRB) && unlocked.length > 0) {
-      const curIdx = unlocked.findIndex((d) => d.id === s.fps.build.towerKind);
-      const nextIdx = curIdx < 0 ? 0 : (curIdx + (pad.justRB ? 1 : unlocked.length - 1)) % unlocked.length;
+    // D-pad Left/Right switches owned guns cleanly during gameplay
+    if (pad.justDpadLeft) fpsCycleWeapon(-1);
+    else if (pad.justDpadRight) fpsCycleWeapon(1);
+
+    const buildList = ["wall", ...towersFor(s.strain, s.mut).map((d) => d.id)];
+    if ((pad.justLB || pad.justRB) && buildList.length > 0) {
+      const curIdx = buildList.indexOf(s.fps.build.towerKind ?? "");
+      const nextIdx = curIdx < 0 ? 0 : (curIdx + (pad.justRB ? 1 : buildList.length - 1)) % buildList.length;
       s.fps.build.active = true;
-      s.fps.build.towerKind = unlocked[nextIdx].id;
+      s.fps.build.towerKind = buildList[nextIdx];
     }
     if (pad.justX) {
       if (s.fps.build.active) fpsPlaceNow(s);
+      else if (s.fps.player.nearShop) setFpsShopOpen(true);
       else if (s.fps.build.lookedTowerId !== null) setFpsInspectId(s.fps.build.lookedTowerId);
-      else if (unlocked.length > 0) { s.fps.build.active = true; s.fps.build.towerKind = unlocked[0].id; }
+      else if (buildList.length > 0) { s.fps.build.active = true; s.fps.build.towerKind = buildList[0]; }
     }
-    if (pad.justA) {
-      if (s.fps.build.active) fpsPlaceNow(s);
-      else if (!s.waving) { startWave(s); bump(); }
+    const keys = inp.keys;
+    const wantJump = keys.has("Space") || inp.jumpQueued || (pad.justA && !s.fps.build.active);
+    inp.jumpQueued = false;
+    if (pad.justA && s.fps.build.active) {
+      fpsPlaceNow(s);
     }
 
-    const keys = inp.keys;
     const kmx = (keys.has("KeyD") ? 1 : 0) - (keys.has("KeyA") ? 1 : 0);
     const kmy = (keys.has("KeyS") ? 1 : 0) - (keys.has("KeyW") ? 1 : 0);
     const klx = (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0);
@@ -5683,15 +5802,32 @@ export default function CowboyJohnsCropDefense() {
       keyLookY: kly,
       mouseDx: inp.mouseDx,
       mouseDy: inp.mouseDy,
-      shoot: inp.mouseShoot || inp.touchFire || keys.has("Space"),
+      shoot: inp.mouseShoot || inp.touchFire,
       aim: inp.mouseAim || keys.has("ShiftLeft") || keys.has("ShiftRight"),
+      jump: wantJump,
       pad,
-    }, SETTINGS.look, perks, dt);
+    }, SETTINGS.look, perks, dt, {
+      towers: s.towers,
+      enemies: s.enemies as unknown as FpsSimEnemy[],
+      time: s.time,
+    });
     inp.mouseDx = 0; inp.mouseDy = 0;
+
+    stepFpsProjectiles(s.fps, dt, () => { s.cash = Math.max(0, s.cash - 35); });
+    stepFpsPowerups(s.fps, dt, {
+      addCash: (n) => { s.cash += n; bump(); },
+      healPlant: (n) => { s.lives = Math.min(s.maxLives, s.lives + n); bump(); },
+    });
 
     updateFpsAimTargets(s.fps, s.towers, (kind, x, y) => canPlaceAt(s, kind as TowerId, x, y));
 
-    const wantShoot = inp.mouseShoot || inp.touchFire || keys.has("Space") || pad.shoot;
+    const wantMelee = pad.justR3 || inp.meleeQueued || keys.has("KeyF") || keys.has("KeyV");
+    inp.meleeQueued = false;
+    if (wantMelee) {
+      fpsMeleeOnce(s);
+    }
+
+    const wantShoot = inp.mouseShoot || inp.touchFire || pad.shoot;
     if (wantShoot) {
       if (s.fps.build.active) {
         fpsPlaceNow(s);
@@ -5700,7 +5836,7 @@ export default function CowboyJohnsCropDefense() {
         fpsShootOnce(s);
       }
     }
-  }, [bump, fpsPlaceNow, fpsShootOnce]);
+  }, [bump, fpsCycleWeapon, fpsMeleeOnce, fpsPlaceNow, fpsShootOnce]);
 
   const flush = useCallback((): void => { const s = sim.current; if (s && s.screen !== "defeat" && s.screen !== "title") persist(s); }, []);
 
@@ -6083,14 +6219,31 @@ export default function CowboyJohnsCropDefense() {
       if (!s || !s.fpsMode || s.screen !== "play") return;
       if ((e.target as HTMLElement | null)?.tagName === "TEXTAREA" || (e.target as HTMLElement | null)?.tagName === "INPUT") return;
       fpsInputRef.current.keys.add(e.code);
-      if (e.code === "KeyB" || e.code === "Tab") { e.preventDefault(); setFpsShopOpen((o) => !o); }
-      else if (e.code === "KeyE" && s.fps.build.lookedTowerId !== null) { setFpsInspectId(s.fps.build.lookedTowerId); }
+      if (e.code === "Space") { e.preventDefault(); fpsInputRef.current.jumpQueued = true; }
+      else if (e.code === "KeyF" || e.code === "KeyV") { fpsInputRef.current.meleeQueued = true; }
+      else if (e.code === "KeyB") { e.preventDefault(); setFpsShopOpen((o) => !o); }
+      else if (e.code === "KeyE") {
+        if (s.fps.player.nearShop) setFpsShopOpen((o) => !o);
+        else if (s.fps.build.lookedTowerId !== null) setFpsInspectId(s.fps.build.lookedTowerId);
+      }
       else if (e.code === "KeyG" && !s.waving) { startWave(s); bump(); }
-      else if (e.code === "KeyQ" && s.fps.build.active) { s.fps.build.active = false; s.fps.build.towerKind = null; }
+      else if (e.code === "KeyQ") {
+        if (s.fps.build.active) { s.fps.build.active = false; s.fps.build.towerKind = null; }
+        else fpsCycleWeapon(1);
+      }
+      else if (e.code === "Tab") {
+        e.preventDefault();
+        const list = ["wall", ...towersFor(s.strain, s.mut).map((d) => d.id)];
+        const cur = list.indexOf(s.fps.build.towerKind ?? "");
+        s.fps.build.active = true;
+        s.fps.build.towerKind = list[(cur + 1) % list.length];
+      }
       else if (e.code.startsWith("Digit")) {
         const idx = parseInt(e.code.slice(5), 10) - 1;
-        const list = towersFor(s.strain, s.mut);
-        if (idx >= 0 && idx < list.length) { s.fps.build.active = true; s.fps.build.towerKind = list[idx].id; }
+        if (idx >= 0 && idx < FPS_WEAPONS.length) {
+          const wid = FPS_WEAPONS[idx].id;
+          if (s.fps.gun.ownedWeapons.includes(wid)) { s.fps.gun.weapon = wid; bump(); }
+        }
       }
     };
     const onUp = (e: KeyboardEvent): void => { fpsInputRef.current.keys.delete(e.code); };
@@ -6160,7 +6313,12 @@ export default function CowboyJohnsCropDefense() {
       fpsAimAtEnemy: (enemyId: number) => boolean;
       fpsShoot: () => { fired: boolean; hits: number; kills: number };
       fpsBuyGun: (id: GunUpgradeId) => boolean;
-      fpsBuySupply: (kind: "fertilizer" | "overdrive") => boolean;
+      fpsBuyWeapon: (id: FpsWeaponId) => boolean;
+      fpsUpgradeShop: () => boolean;
+      fpsMelee: () => { swung: boolean; hits: number; kills: number; damage: number };
+      fpsJump: () => void;
+      fpsSpawnPowerup: (x: number, z: number, kind?: FpsPowerupKind) => void;
+      fpsBuySupply: (kind: "fertilizer" | "overdrive" | "medkit") => boolean;
       fpsSelectTower: (kind: string | null) => void;
       fpsPlaceTower: () => boolean;
       fpsUpgradeTower: (id: number, path: 0 | 1) => boolean;
@@ -6229,7 +6387,22 @@ export default function CowboyJohnsCropDefense() {
           padConnected: s.fps.padConnected,
           padName: s.fps.padName,
           webglOk: fpsRendererRef.current?.isWebglOk() ?? false,
+          y: p.y, vy: p.vy, grounded: p.grounded,
+          hp: p.hp, maxHp: p.maxHp, hurtT: p.hurtT,
+          meleeT: p.meleeT, meleeHits: p.meleeHits,
+          rapidT: p.rapidT, dmgBoostT: p.dmgBoostT, speedT: p.speedT,
+          nearShop: p.nearShop,
+          barn: { ...FPS_BARN },
+          props: FPS_PROPS.map((pr) => ({ ...pr })),
+          burrows: FPS_BURROWS.map((b, i) => ({ ...b, pulse: s.fps.burrowPulse[i] ?? 0 })),
+          walls: s.fps.walls.map((w) => ({ id: w.id, x: w.x, z: w.z, hp: w.hp, maxHp: w.maxHp, tier: w.tier })),
+          projectiles: s.fps.projectiles.length,
+          powerups: s.fps.powerups.map((pu) => ({ id: pu.id, kind: pu.kind, x: pu.x, z: pu.z })),
+          chargingEnemies: Array.from(s.fps.enemyMeta.entries()).filter(([, m]) => m.charging).map(([id, m]) => ({ id, chargeT: m.chargeT })),
+          aggroEnemies: Array.from(s.fps.enemyMeta.entries()).filter(([, m]) => m.aggro).map(([id]) => id),
+          spawnQ: s.spawnQ.slice(0, 6).map((q) => ({ at: q.at, kind: q.kind })),
           enemyVisuals: fpsRendererRef.current?.getEnemyVisualDebug() ?? [],
+          worldVisuals: fpsRendererRef.current?.getWorldVisualDebug() ?? null,
           field: { w: FPS_FIELD_W, d: FPS_FIELD_D, offX: FPS_OFF_X, offZ: FPS_OFF_Z, simBounds: { ...FPS_SIM_BOUNDS } },
           damageNumbers: s.fps.damageNumbers.map((d) => ({ text: d.text, crit: d.crit, kill: d.kill })),
           particles: s.fps.particles.length,
@@ -6261,7 +6434,12 @@ export default function CowboyJohnsCropDefense() {
       },
       fpsShoot: () => { const s = sim.current; if (!s) return { fired: false, hits: 0, kills: 0 }; s.fps.player.fireCd = 0; const r = fpsShootOnce(s); bump(); return r; },
       fpsBuyGun: (id: GunUpgradeId) => fpsBuyGun(id),
-      fpsBuySupply: (kind: "fertilizer" | "overdrive") => fpsBuySupply(kind),
+      fpsBuyWeapon: (id: FpsWeaponId) => fpsBuyOrEquipWeapon(id),
+      fpsUpgradeShop: () => fpsUpgradeShopTier(),
+      fpsMelee: () => { const s = sim.current; if (!s) return { swung: false, hits: 0, kills: 0, damage: 0 }; s.fps.player.meleeCd = 0; const r = fpsMeleeOnce(s); bump(); return r; },
+      fpsJump: () => { fpsInputRef.current.jumpQueued = true; },
+      fpsSpawnPowerup: (x: number, z: number, kind?: FpsPowerupKind) => { const s = sim.current; if (s) { spawnFpsPowerup(s.fps, x, z, kind); bump(); } },
+      fpsBuySupply: (kind: "fertilizer" | "overdrive" | "medkit") => fpsBuySupply(kind),
       fpsSelectTower: (kind: string | null) => {
         const s = sim.current; if (!s) return;
         s.fps.build.active = !!kind;
@@ -6928,11 +7106,19 @@ export default function CowboyJohnsCropDefense() {
                 cash={s.cash}
                 lives={s.lives}
                 maxLives={s.maxLives}
+                playerHp={s.fps.player.hp}
+                playerMaxHp={s.fps.player.maxHp}
+                playerHurtT={s.fps.player.hurtT}
                 enemies={s.enemies.length}
                 strainName={s.strain ? (s.strain === "ruderalis" ? "Ruderalis (Hybrid)" : STRAINS[s.strain].name) : null}
                 perks={perks}
                 gun={s.fps.gun}
                 overdriveT={s.fps.player.overdriveT}
+                rapidT={s.fps.player.rapidT}
+                dmgBoostT={s.fps.player.dmgBoostT}
+                speedT={s.fps.player.speedT}
+                nearShop={s.fps.player.nearShop}
+                wallCount={s.fps.walls.length}
                 hitMarkerT={s.fps.player.hitMarkerT}
                 hitCrit={s.fps.player.hitCrit}
                 aiming={s.fps.player.aiming}
@@ -6957,7 +7143,11 @@ export default function CowboyJohnsCropDefense() {
                 onUpdateLook={updateLookPref}
                 onResetLook={resetLookPref}
                 onBuyGunUpgrade={fpsBuyGun}
+                onBuyOrEquipWeapon={fpsBuyOrEquipWeapon}
+                onCycleWeapon={() => fpsCycleWeapon(1)}
+                onUpgradeShopTier={fpsUpgradeShopTier}
                 onBuyFertilizer={() => fpsBuySupply("fertilizer")}
+                onBuyMedkit={() => fpsBuySupply("medkit")}
                 onBuyOverdrive={() => fpsBuySupply("overdrive")}
                 onSelectTowerToPlace={(kind) => {
                   s.fps.build.active = !!kind;
@@ -6981,6 +7171,8 @@ export default function CowboyJohnsCropDefense() {
                 onPause={() => { s.screen = "paused"; bump(); }}
                 onTouchMove={(mx, my) => { fpsInputRef.current.touchMoveX = mx; fpsInputRef.current.touchMoveY = my; }}
                 onTouchFire={(f) => { fpsInputRef.current.touchFire = f; }}
+                onTouchJump={() => { fpsInputRef.current.jumpQueued = true; }}
+                onTouchMelee={() => { fpsInputRef.current.meleeQueued = true; }}
               />
             )}
             {blessCard}
