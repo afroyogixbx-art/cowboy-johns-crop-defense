@@ -811,7 +811,12 @@ try {
       dbg = await api(page, "window.__CJCD.dbg()");
       check("fps: tower upgraded A+B mid-wave", upA && upB && dbg.towers[0].a === 1 && dbg.towers[0].b === 1);
 
-      // Shop UI + Gun upgrades + Supplies
+      // Shop UI (barn-only rule: blocked outside barn, opens once player walks inside Cowboy John Shop)
+      await tap(page, "fps-shop-btn");
+      check("fps: shop blocked outside Cowboy John Shop barn", !(await has(page, "fps-shop")));
+      f = await api(page, "window.__CJCD.getFps()");
+      await api(page, "window.__CJCD.fpsAim(" + (f.barn.cx - 1.5) + ", " + f.barn.cz + ", " + (-Math.PI / 2) + ", 0)");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
       await tap(page, "fps-shop-btn");
       check("fps: shop modal opens", await has(page, "fps-shop"));
       if (SHOTS_FPS) {
@@ -855,7 +860,10 @@ try {
       f = await api(page, "window.__CJCD.getFps()");
       check("fps: save round-trip keeps fps mode & gun upgrades", f.mode === "fps" && f.gun.damage === 1 && f.gun.scope === 1, JSON.stringify(f.gun));
 
-      // Controller buttons: Y opens shop, B closes shop, RB equips tower
+      // Controller buttons: Y opens shop (when inside Cowboy John Shop), B closes shop
+      f = await api(page, "window.__CJCD.getFps()");
+      await api(page, "window.__CJCD.fpsAim(" + (f.barn.cx - 1.5) + ", " + f.barn.cz + ", " + (-Math.PI / 2) + ", 0)");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
       await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0,0,0,0], buttons: { 3: 1 } })");
       await api(page, "window.__CJCD.fpsStep(0.05)");
       await sleep(120);
@@ -1099,6 +1107,9 @@ try {
       check("fps pad: Start resumes from pause", g.screen === "play" && !(await has(page, "paused")), JSON.stringify(g.screen));
 
       await api(page, "window.__CJCD.cash(5000)");
+      f = await api(page, "window.__CJCD.getFps()");
+      await api(page, "window.__CJCD.fpsAim(" + (f.barn.cx - 1.5) + ", " + f.barn.cz + ", " + (-Math.PI / 2) + ", 0)");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
       await padStep(page, { 3: 1 });
       await sleep(100);
       check("fps pad: Y opens shop", await has(page, "fps-shop"));
@@ -1510,12 +1521,111 @@ try {
       bd.enemies = [newest];
       check("fps burrow beacon: spawned bugs emerge at the burrows", bd.enemies.length > 0 && atBurrow, JSON.stringify(bd.enemies.map((e) => [e.kind, Math.round(e.x), Math.round(e.y)])));
 
-      // CLO-17: power-up drops rarer, weighted to elites/bosses
+      // CLO-18: much rarer random power-up drops
       const dc = await api(page, "({ mite: window.__CJCD.fpsPowerupDropChance('mite'), aphid: window.__CJCD.fpsPowerupDropChance('aphid'), inchworm: window.__CJCD.fpsPowerupDropChance('inchworm'), gnat: window.__CJCD.fpsPowerupDropChance('gnat'), caterpillar: window.__CJCD.fpsPowerupDropChance('caterpillar'), locust: window.__CJCD.fpsPowerupDropChance('locust'), mildew: window.__CJCD.fpsPowerupDropChance('mildew'), beetle: window.__CJCD.fpsPowerupDropChance('beetle'), queen: window.__CJCD.fpsPowerupDropChance('queen'), king: window.__CJCD.fpsPowerupDropChance('king'), joe: window.__CJCD.fpsPowerupDropChance('joe') })");
-      const smallOk = ["mite", "aphid", "inchworm", "gnat"].every((k) => dc[k] >= 0.02 && dc[k] <= 0.03);
-      const medOk = ["caterpillar", "locust", "mildew"].every((k) => dc[k] >= 0.06 && dc[k] <= 0.08);
-      check("fps powerups: rare drops on small (~2-3%) & medium (~6-8%) bugs", smallOk && medOk, JSON.stringify(dc));
-      check("fps powerups: elites drop more often (beetle ~25%, queen ~60%) and bosses always (king/joe 100%)", dc.beetle > dc.caterpillar && dc.queen > dc.beetle && dc.king === 1 && dc.joe === 1, JSON.stringify(dc));
+      const smallOk = ["mite", "aphid", "inchworm", "gnat"].every((k) => dc[k] >= 0.004 && dc[k] <= 0.01);
+      const medOk = ["caterpillar", "locust", "mildew"].every((k) => dc[k] >= 0.012 && dc[k] <= 0.025);
+      check("fps powerups: very rare random drops on small (<=1%) & medium (<=2.5%) bugs", smallOk && medOk, JSON.stringify(dc));
+      check("fps powerups: elites (~9-12%) & bosses (~45%) rare but higher than regular bugs", dc.beetle >= 0.08 && dc.beetle <= 0.12 && dc.queen >= 0.10 && dc.queen <= 0.15 && dc.king >= 0.4 && dc.king <= 0.55 && dc.joe >= 0.4 && dc.joe <= 0.55, JSON.stringify(dc));
+
+      // CLO-18: fresh FPS run checks (extra +$100 starting cash, starter pistol, weaker/fewer wave 1, barn-only shop, ammo/reload/refill, throwables, cheaper walls & explicit wall upgrades)
+      {
+        const { page: p18, errs: e18 } = await open(1280, 720);
+        await startFps(p18);
+        await tap(p18, "strain-sativa"); await sleep(250);
+        const gStart = await api(p18, "window.__CJCD.get()");
+        let f18 = await api(p18, "window.__CJCD.getFps()");
+        check("fps clo18: starts with extra +$100 cash ($100 vs TD $0)", gStart.cash === 100, JSON.stringify({ cash: gStart.cash }));
+        check("fps clo18: starter weapon is compact Farm Pistol (not shotgun/rifle)", f18.gun.weapon === "pistol" && f18.worldVisuals.activeWeapon === "pistol", JSON.stringify({ w: f18.gun.weapon, vis: f18.worldVisuals.activeWeapon }));
+
+        // Early wave 1 rebalancing: fewer mobs (<=4) & softer HP
+        await api(p18, "window.__CJCD.startWave()");
+        await api(p18, "window.__CJCD.fpsStep(0.05)");
+        f18 = await api(p18, "window.__CJCD.getFps()");
+        const w1Count = f18.spawnQ.length + (await api(p18, "window.__CJCD.dbg()")).enemies.length;
+        check("fps clo18: early wave 1 has far fewer mobs (<= 4 vs TD 7)", w1Count >= 2 && w1Count <= 4, JSON.stringify({ w1Count }));
+        await api(p18, "window.__CJCD.endWave()");
+
+        // Barn-only shop lock: cannot open remotely outside barn
+        await api(p18, "window.__CJCD.fpsAim(55, 52, 0, 0)");
+        await api(p18, "window.__CJCD.fpsStep(0.05)");
+        const remoteOpen = await api(p18, "window.__CJCD.fpsTryOpenShop()");
+        check("fps clo18: shop cannot open remotely outside Cowboy John Shop barn", remoteOpen === false && !(await has(p18, "fps-shop")));
+
+        // Ammo & Reload + Refill
+        const mag0 = (await api(p18, "window.__CJCD.getFps()")).gun.ammoMag.pistol;
+        await api(p18, "window.__CJCD.fpsShoot()");
+        await api(p18, "window.__CJCD.fpsShoot()");
+        const afterShots = (await api(p18, "window.__CJCD.getFps()")).gun.ammoMag.pistol;
+        check("fps clo18: shooting consumes magazine ammo", afterShots === mag0 - 2, JSON.stringify({ mag0, afterShots }));
+        const didReload = await api(p18, "window.__CJCD.fpsReload()");
+        for (let i = 0; i < 30; i++) await api(p18, "window.__CJCD.fpsStep(0.05)");
+        const afterReload = await api(p18, "window.__CJCD.getFps()");
+        check("fps clo18: reload refills mag from reserve", didReload === true && afterReload.gun.ammoMag.pistol === mag0 && afterReload.gun.ammoReserve.pistol < 96, JSON.stringify({ mag: afterReload.gun.ammoMag.pistol, res: afterReload.gun.ammoReserve.pistol }));
+
+        // Cheaper $28 wooden wall + NO auto-upgrade on Shop Tier unlock + explicit Shop Wall Upgrade transforms existing placed walls!
+        await api(p18, "window.__CJCD.cash(2000)");
+        const refilledAmmo = await api(p18, "window.__CJCD.fpsBuyAmmo(false)");
+        const afterRefill = await api(p18, "window.__CJCD.getFps()");
+        check("fps clo18: ammo refill restores full pistol reserve in shop", refilledAmmo === true && afterRefill.gun.ammoReserve.pistol === 96, JSON.stringify({ refilledAmmo, res: afterRefill.gun.ammoReserve.pistol }));
+        const cashBeforeWall = (await api(p18, "window.__CJCD.get()")).cash;
+        await api(p18, "window.__CJCD.fpsAim(66, 52, -Math.PI/2, -0.35)");
+        await api(p18, "window.__CJCD.fpsSelectTower('wall')");
+        const placedW = await api(p18, "window.__CJCD.fpsPlaceTower()");
+        const cashAfterWall = (await api(p18, "window.__CJCD.get()")).cash;
+        check("fps clo18: basic Timber Wall is cheaper ($28)", placedW === true && cashBeforeWall - cashAfterWall === 28, JSON.stringify({ cost: cashBeforeWall - cashAfterWall }));
+        await api(p18, "window.__CJCD.fpsUpgradeShop()");
+        await api(p18, "window.__CJCD.fpsUpgradeShop()");
+        await api(p18, "window.__CJCD.fpsStep(0.05)");
+        f18 = await api(p18, "window.__CJCD.getFps()");
+        check("fps clo18: unlocking Shop Tiers T2/T3 does NOT auto-upgrade walls", f18.gun.wallTier === 1 && f18.walls[0].tier === 1 && f18.walls[0].maxHp === 180, JSON.stringify({ wallTier: f18.gun.wallTier, w: f18.walls[0] }));
+        const upWalls = await api(p18, "window.__CJCD.fpsUpgradeWalls()");
+        await api(p18, "window.__CJCD.fpsStep(0.05)");
+        f18 = await api(p18, "window.__CJCD.getFps()");
+        check("fps clo18: explicit Shop Wall Upgrade immediately upgrades ALL existing placed walls & 3D visuals", upWalls === true && f18.gun.wallTier === 2 && f18.walls[0].tier === 2 && f18.walls[0].maxHp === 380 && f18.worldVisuals.wallTiers[0] === 2, JSON.stringify({ wallTier: f18.gun.wallTier, w: f18.walls[0], vis: f18.worldVisuals.wallTiers }));
+
+        // Buyable throwables: Neem Frag Grenade + Sweet Bud Lure (Monkey Bomb attracts pests then explodes!)
+        const boughtG = await api(p18, "window.__CJCD.fpsBuyConsumable('grenade')");
+        const boughtL = await api(p18, "window.__CJCD.fpsBuyConsumable('lure')");
+        check("fps clo18: can buy Neem Frag Grenade & Sweet Bud Lure from shop", boughtG === true && boughtL === true);
+        // Throw Neem Frag Grenade near a spawned beetle -> explodes & damages it
+        await api(p18, "window.__CJCD.spawn('beetle', 1)");
+        await api(p18, "window.__CJCD.fpsStep(0.02)");
+        let d18 = await api(p18, "window.__CJCD.dbg()");
+        const b1 = d18.enemies.find((e) => e.kind === "beetle");
+        const b1Hp0 = b1.hp;
+        const b1x = b1.x / 20 + f18.field.offX, b1z = b1.y / 20 + f18.field.offZ;
+        await api(p18, "window.__CJCD.fpsAim(" + (b1x + 6) + ", " + b1z + ", " + (Math.PI / 2) + ", -0.15)");
+        await api(p18, "window.__CJCD.fpsThrow('grenade')");
+        for (let i = 0; i < 35; i++) await api(p18, "window.__CJCD.fpsStep(0.05)");
+        d18 = await api(p18, "window.__CJCD.dbg()");
+        const b1After = d18.enemies.find((e) => e.id === b1.id);
+        check("fps clo18: Neem Frag Grenade explodes in AoE and damages/kills pests", !b1After || b1After.hp < b1Hp0, JSON.stringify({ before: b1Hp0, after: b1After ? b1After.hp : 0 }));
+
+        // Throw Sweet Bud Lure -> attracts nearby bug toward lure then detonates!
+        await api(p18, "window.__CJCD.spawn('beetle', 1)");
+        await api(p18, "window.__CJCD.fpsStep(0.02)");
+        d18 = await api(p18, "window.__CJCD.dbg()");
+        const b2 = d18.enemies[d18.enemies.length - 1];
+        const b2x = b2.x / 20 + f18.field.offX, b2z = b2.y / 20 + f18.field.offZ;
+        // Throw lure 9m south of the beetle (perpendicular to plant)
+        await api(p18, "window.__CJCD.fpsAim(" + b2x + ", " + (b2z + 4) + ", " + Math.PI + ", -0.15)");
+        await api(p18, "window.__CJCD.fpsThrow('lure')");
+        for (let i = 0; i < 18; i++) await api(p18, "window.__CJCD.fpsStep(0.05)");
+        f18 = await api(p18, "window.__CJCD.getFps()");
+        const lureObj = f18.throwables.find((t) => t.kind === "lure");
+        const dBeforeAttr = Math.hypot((await api(p18, "window.__CJCD.dbg()")).enemies.find((e) => e.id === b2.id).y / 20 + f18.field.offZ - lureObj.z);
+        for (let i = 0; i < 45; i++) await api(p18, "window.__CJCD.fpsStep(0.05)");
+        const dMid = (await api(p18, "window.__CJCD.dbg()")).enemies.find((e) => e.id === b2.id);
+        const dAfterAttr = dMid ? Math.hypot(dMid.y / 20 + f18.field.offZ - lureObj.z) : 0;
+        check("fps clo18: Sweet Bud Lure attracts nearby pests toward it", !dMid || dAfterAttr < dBeforeAttr, JSON.stringify({ dBeforeAttr, dAfterAttr }));
+        // Step past 4.5s fuse so lure detonates
+        for (let i = 0; i < 75; i++) await api(p18, "window.__CJCD.fpsStep(0.05)");
+        const fEnd = await api(p18, "window.__CJCD.getFps()");
+        check("fps clo18: Sweet Bud Lure detonates after fuse", fEnd.throwables.length === 0, JSON.stringify(fEnd.throwables));
+        check("fps clo18: zero page errors", e18.length === 0, e18.join(" | "));
+        await p18.browserContext().close();
+      }
 
       // CLO-17: hemp plant moved further back (east), shop still behind it and inside the fence
       const pf = await api(page, "window.__CJCD.getFps()");

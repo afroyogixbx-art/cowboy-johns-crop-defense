@@ -4,12 +4,16 @@ import {
   FPS_POWERUP_DEFS,
   FPS_SHOP_TIERS,
   FPS_STRAIN_PERKS,
+  FPS_CONSUMABLES,
   FPS_WALL_TIERS,
   FPS_WEAPON_MAP,
+  FPS_WEAPONS,
   GUN_UPGRADES,
   normalizeGunState,
+  normalizeWeaponId,
 } from "./fpsTypes";
 import type {
+  FpsConsumableKind,
   FpsGunState,
   FpsLookSettings,
   FpsPowerupKind,
@@ -132,18 +136,70 @@ export function isInsideShopBarn(x: number, z: number): boolean {
 export function isNearShopCounter(x: number, z: number): boolean {
   const dx = x - FPS_BARN.cx;
   const dz = z - FPS_BARN.cz;
-  return isInsideShopBarn(x, z) || (dx >= -6.2 && dx <= 4.2 && Math.abs(dz) <= 4.4);
+  // Must be physically inside Cowboy John Shop (or right on its open doorway threshold)
+  return isInsideShopBarn(x, z) || (dx >= -FPS_BARN.w * 0.5 - 0.8 && dx <= FPS_BARN.w * 0.5 && Math.abs(dz) <= FPS_BARN.entranceW * 0.55);
 }
 
-/** First-person early-wave spawn gap multiplier (2.0x on wave 1 -> 1.0x by wave 10). */
+/** Barn-only shop rule: player must physically walk inside Cowboy John Shop to open it. */
+export function canOpenFpsShop(fps: FpsState): boolean {
+  return isNearShopCounter(fps.player.x, fps.player.z);
+}
+
+/** First-person early-wave spawn gap multiplier (2.3x on wave 1 -> 1.0x by wave 10). */
 export function fpsSpawnGapMul(wave: number): number {
-  return 1 + Math.max(0, 10 - wave) / 9;
+  return 1 + Math.max(0, 10 - wave) * 0.145;
 }
 
 /** Comfortable initial delay on early FPS waves before the first bug emerges. */
 export function fpsWaveLeadIn(wave: number): number {
   if (wave >= 6) return 0;
-  return Number(((6 - wave) * 0.45).toFixed(2));
+  return Number(((6 - wave) * 0.5).toFixed(2));
+}
+
+/**
+ * First-person enemy HP multiplier: noticeably softer on waves 1–4, stepping up at
+ * 5-wave / boss milestones (W5, W10, W15, W20+). Classic TD is untouched.
+ */
+export function fpsEnemyHpMul(wave: number): number {
+  const w = Math.max(1, wave);
+  if (w === 1) return 0.55;
+  if (w === 2) return 0.62;
+  if (w === 3) return 0.70;
+  if (w === 4) return 0.78;
+  if (w < 10) return 0.85;
+  if (w < 15) return 0.92;
+  if (w < 20) return 0.96;
+  return 1.0;
+}
+
+/**
+ * First-person wave mob-count scaling: cuts waves 1–4 significantly so early rounds are
+ * calm & playable, with chapter step-ups at waves 5, 10 (boss), 15, and 20+.
+ */
+export function fpsWaveCountMul(wave: number): number {
+  const w = Math.max(1, wave);
+  if (w === 1) return 0.42; // 7 -> 3 mites
+  if (w === 2) return 0.40; // 10 -> 4 mites
+  if (w === 3) return 0.46; // 8+5 -> 4+2
+  if (w === 4) return 0.42; // 12 -> 5 aphids
+  if (w === 5) return 0.58; // first 5-wave milestone step-up
+  if (w < 10) return 0.66;
+  if (w === 10) return 0.76; // boss milestone
+  if (w < 15) return 0.82;  // post-boss chapter 2
+  if (w < 20) return 0.90;  // wave 15 milestone
+  return 1.0;               // wave 20+ full intensity
+}
+
+export function fpsScaleWaveGroups<T extends { kind: string; n: number; gap: number; delay: number }>(
+  wave: number,
+  groups: T[],
+): T[] {
+  const mul = fpsWaveCountMul(wave);
+  return groups.map((g) => {
+    const isBoss = g.kind === "king" || g.kind === "joe" || g.kind === "queen";
+    const scaled = isBoss ? Math.max(1, g.n) : Math.max(1, Math.round(g.n * mul));
+    return { ...g, n: scaled };
+  });
 }
 
 export interface FpsDamageNumber {
@@ -206,6 +262,16 @@ export interface FpsPowerup {
   max: number;
 }
 
+export interface FpsThrowable {
+  id: number;
+  kind: FpsConsumableKind;
+  x: number; y: number; z: number;
+  vx: number; vy: number; vz: number;
+  landed: boolean;
+  fuseT: number;   // time elapsed since landing (or throw for frag)
+  fuseMax: number; // explodes when fuseT >= fuseMax
+}
+
 export interface FpsPlayer {
   x: number;
   y: number;          // feet height above ground (0 on ground)
@@ -225,6 +291,8 @@ export interface FpsPlayer {
   smoothPitchVel: number;
   bob: number;
   fireCd: number;
+  reloadingT: number;
+  reloadingMax: number;
   recoil: number;
   muzzleT: number;
   meleeCd: number;
@@ -280,6 +348,7 @@ export interface FpsState {
   walls: FpsWall[];
   projectiles: FpsEnemyProjectile[];
   powerups: FpsPowerup[];
+  throwables: FpsThrowable[];
   burrowPulse: number[];
   /** Seconds of "recently spawned" beacon hold per burrow. */
   burrowActiveT: number[];
@@ -297,6 +366,7 @@ export interface FpsState {
   nextWallId: number;
   nextProjId: number;
   nextPowerupId: number;
+  nextThrowId: number;
   enemyMeta: Map<number, FpsEnemyMeta>;
   padConnected: boolean;
   padName: string;
@@ -327,6 +397,8 @@ export function createFpsState(gun?: Partial<FpsGunState>): FpsState {
       smoothPitchVel: 0,
       bob: 0,
       fireCd: 0,
+      reloadingT: 0,
+      reloadingMax: 0,
       recoil: 0,
       muzzleT: 0,
       meleeCd: 0,
@@ -362,6 +434,7 @@ export function createFpsState(gun?: Partial<FpsGunState>): FpsState {
     walls: [],
     projectiles: [],
     powerups: [],
+    throwables: [],
     burrowPulse: FPS_BURROWS.map(() => 0),
     burrowActiveT: FPS_BURROWS.map(() => 0),
     burrowBeacon: FPS_BURROWS.map(() => 0),
@@ -375,6 +448,7 @@ export function createFpsState(gun?: Partial<FpsGunState>): FpsState {
     nextWallId: 1,
     nextProjId: 1,
     nextPowerupId: 1,
+    nextThrowId: 1,
     enemyMeta: new Map(),
     padConnected: false,
     padName: "",
@@ -785,6 +859,12 @@ export function stepPlayerMovementAndLook(
 
   // Cooldowns & timers
   if (p.fireCd > 0) p.fireCd = Math.max(0, p.fireCd - dt);
+  if (p.reloadingT > 0) {
+    p.reloadingT = Math.max(0, p.reloadingT - dt);
+    if (p.reloadingT === 0) {
+      finishFpsReload(fps);
+    }
+  }
   if (p.recoil > 0) p.recoil = Math.max(0, p.recoil - dt * 6.5);
   if (p.muzzleT > 0) p.muzzleT = Math.max(0, p.muzzleT - dt);
   if (p.meleeCd > 0) p.meleeCd = Math.max(0, p.meleeCd - dt);
@@ -892,7 +972,8 @@ export function canPlaceFpsWall(fps: FpsState, wx: number, wz: number): boolean 
 
 export function placeFpsWall(fps: FpsState, wx: number, wz: number, yaw: number): FpsWall | null {
   if (!canPlaceFpsWall(fps, wx, wz)) return null;
-  const def = getWallTierDef(fps.gun.shopTier);
+  // Explicitly uses wallTier (never auto-upgraded by shopTier or waves!)
+  const def = getWallTierDef(fps.gun.wallTier);
   const w: FpsWall = {
     id: fps.nextWallId++,
     x: wx,
@@ -906,6 +987,20 @@ export function placeFpsWall(fps: FpsState, wx: number, wz: number, yaw: number)
   };
   fps.walls.push(w);
   return w;
+}
+
+/** Explicitly upgrade wallTier AND immediately transform all currently placed walls on the map. */
+export function upgradeAllFpsWalls(fps: FpsState, newTier: 1 | 2 | 3): void {
+  fps.gun.wallTier = newTier;
+  const def = getWallTierDef(newTier);
+  for (const w of fps.walls) {
+    const ratio = w.maxHp > 0 ? clampNum(w.hp / w.maxHp, 0.2, 1) : 1;
+    w.tier = def.tier;
+    w.width = def.width;
+    w.maxHp = def.hp;
+    // Preserve HP ratio + slight reinforcement heal so damaged walls get stronger immediately
+    w.hp = Math.min(def.hp, Math.round(def.hp * Math.min(1, ratio + 0.15)));
+  }
 }
 
 export function updateFpsAimTargets(
@@ -962,12 +1057,74 @@ export interface FireGunCallbacks {
 }
 
 export function getCurrentSingleShotDmg(fps: FpsState, perks: FpsStrainPerks): number {
-  const wep = FPS_WEAPON_MAP[fps.gun.weapon] ?? FPS_WEAPON_MAP.revolver;
+  const wep = FPS_WEAPON_MAP[fps.gun.weapon] ?? FPS_WEAPON_MAP.pistol;
   const dmgMulTable = [1.0, 1.45, 2.0, 2.75, 3.65, 4.8];
   const upgMul = dmgMulTable[fps.gun.damage] ?? 4.8;
   const blessMul = 1 + fps.gun.blessingBonusDmg;
   const boostMul = (fps.player.overdriveT > 0 ? 1.5 : 1.0) * (fps.player.dmgBoostT > 0 ? 2.0 : 1.0);
   return wep.baseDmg * upgMul * perks.dmgMul * blessMul * boostMul;
+}
+
+export function finishFpsReload(fps: FpsState): void {
+  const wid = normalizeWeaponId(fps.gun.weapon);
+  const wep = FPS_WEAPON_MAP[wid];
+  const mag = fps.gun.ammoMag[wid] ?? 0;
+  const res = fps.gun.ammoReserve[wid] ?? 0;
+  const need = Math.max(0, wep.magSize - mag);
+  const load = Math.min(need, res);
+  fps.gun.ammoMag[wid] = mag + load;
+  fps.gun.ammoReserve[wid] = res - load;
+  fps.player.reloadingT = 0;
+  fps.player.reloadingMax = 0;
+}
+
+export function startFpsReload(fps: FpsState): boolean {
+  const wid = normalizeWeaponId(fps.gun.weapon);
+  const wep = FPS_WEAPON_MAP[wid];
+  const mag = fps.gun.ammoMag[wid] ?? 0;
+  const res = fps.gun.ammoReserve[wid] ?? 0;
+  if (fps.player.reloadingT > 0 || mag >= wep.magSize || res <= 0) return false;
+  fps.player.reloadingT = wep.reloadTime;
+  fps.player.reloadingMax = wep.reloadTime;
+  fps.hintText = "Reloading " + wep.short + "...";
+  fps.hintT = wep.reloadTime;
+  return true;
+}
+
+export function refillFpsWeaponAmmo(fps: FpsState, wid: FpsWeaponId): boolean {
+  const id = normalizeWeaponId(wid);
+  const wep = FPS_WEAPON_MAP[id];
+  const curMag = fps.gun.ammoMag[id] ?? 0;
+  const curRes = fps.gun.ammoReserve[id] ?? 0;
+  if (curMag >= wep.magSize && curRes >= wep.maxReserve) return false;
+  fps.gun.ammoMag[id] = wep.magSize;
+  fps.gun.ammoReserve[id] = wep.maxReserve;
+  if (fps.gun.weapon === id) {
+    fps.player.reloadingT = 0;
+    fps.player.reloadingMax = 0;
+  }
+  return true;
+}
+
+export function refillAllFpsAmmo(fps: FpsState): boolean {
+  let any = false;
+  for (const wid of fps.gun.ownedWeapons) {
+    if (refillFpsWeaponAmmo(fps, wid)) any = true;
+  }
+  return any;
+}
+
+/** Anti-softlock: if completely out of ammo across all owned guns at wave start, grant 12 emergency pistol rounds. */
+export function ensureFpsEmergencyAmmo(fps: FpsState): boolean {
+  let total = 0;
+  for (const wid of fps.gun.ownedWeapons) {
+    total += (fps.gun.ammoMag[wid] ?? 0) + (fps.gun.ammoReserve[wid] ?? 0);
+  }
+  if (total > 0) return false;
+  fps.gun.ammoMag.pistol = Math.min(FPS_WEAPON_MAP.pistol.magSize, 12);
+  fps.hintText = "Cowboy John tossed you 12 emergency pistol rounds!";
+  fps.hintT = 3.2;
+  return true;
 }
 
 export function fireFpsGun(
@@ -978,9 +1135,23 @@ export function fireFpsGun(
   cb: FireGunCallbacks,
 ): { fired: boolean; hits: number; kills: number } {
   const p = fps.player;
-  if (p.fireCd > 0) return { fired: false, hits: 0, kills: 0 };
+  if (p.fireCd > 0 || p.reloadingT > 0) return { fired: false, hits: 0, kills: 0 };
 
-  const wep = FPS_WEAPON_MAP[fps.gun.weapon] ?? FPS_WEAPON_MAP.revolver;
+  const wid = normalizeWeaponId(fps.gun.weapon);
+  const wep = FPS_WEAPON_MAP[wid];
+  const curMag = fps.gun.ammoMag[wid] ?? 0;
+  const curRes = fps.gun.ammoReserve[wid] ?? 0;
+  if (curMag <= 0) {
+    if (curRes > 0) {
+      startFpsReload(fps);
+    } else {
+      cb.onHint("Out of " + wep.short + " ammo! Bash (F) or refill inside Cowboy John Shop.");
+    }
+    return { fired: false, hits: 0, kills: 0 };
+  }
+
+  fps.gun.ammoMag[wid] = curMag - 1;
+
   const rofMulTable = [1.0, 1.3, 1.65, 2.05, 2.5, 3.0];
   const overMul = (p.overdriveT > 0 ? 1.65 : 1.0) * (p.rapidT > 0 ? 1.6 : 1.0);
   const rof = wep.baseRof * (rofMulTable[fps.gun.rof] ?? 3.0) * perks.rofMul * overMul;
@@ -988,6 +1159,11 @@ export function fireFpsGun(
   p.recoil = Math.min(1, p.recoil + (wep.id === "shotgun" || wep.id === "slug" ? 0.9 : 0.65));
   p.muzzleT = 0.06;
   p.shotsFired += 1;
+
+  // Auto-start reload if this was the last round in the magazine and reserve ammo remains
+  if (fps.gun.ammoMag[wid] <= 0 && curRes > 0) {
+    startFpsReload(fps);
+  }
 
   const totalPellets = wep.pellets + fps.gun.spread;
   const perPelletDmg = getCurrentSingleShotDmg(fps, perks);
@@ -1120,7 +1296,7 @@ export function performFpsMelee(
   p.meleeCd = 0.60;
   p.meleeT = 0.28;
 
-  const wep = FPS_WEAPON_MAP[fps.gun.weapon] ?? FPS_WEAPON_MAP.revolver;
+  const wep = FPS_WEAPON_MAP[fps.gun.weapon] ?? FPS_WEAPON_MAP.pistol;
   const singleShot = getCurrentSingleShotDmg(fps, perks);
   const meleeDmg = Math.round(Math.max(wep.meleeDmg * (1 + fps.gun.damage * 0.28) * (p.dmgBoostT > 0 ? 2 : 1), singleShot * 1.55));
   const pierce = 2 + wep.bonusPierce;
@@ -1318,18 +1494,31 @@ export function stepFpsEnemyBehavior(
     meta.chargeT = 0;
   }
 
-  // Target: player when aggroed, otherwise the hemp plant
-  const tgtSimX = meta.aggro ? fpsToSimX(p.x) : plantSimX;
-  const tgtSimY = meta.aggro ? fpsToSimZ(p.z) : plantSimY;
+  // Check for an active landed Sweet Bud Lure (farm monkey bomb) within 24m — attracts pests!
+  let activeLure: FpsThrowable | null = null;
+  let bestLureD = 24.0;
+  for (const th of fps.throwables) {
+    if (th.kind === "lure" && th.landed) {
+      const ld = Math.hypot(th.x - ex, th.z - ez);
+      if (ld < bestLureD) {
+        bestLureD = ld;
+        activeLure = th;
+      }
+    }
+  }
+
+  // Target: active Sweet Bud Lure first, then player when aggroed, otherwise the hemp plant
+  const tgtSimX = activeLure ? fpsToSimX(activeLure.x) : meta.aggro ? fpsToSimX(p.x) : plantSimX;
+  const tgtSimY = activeLure ? fpsToSimZ(activeLure.z) : meta.aggro ? fpsToSimZ(p.z) : plantSimY;
   const dx = tgtSimX - e.x;
   const dy = tgtSimY - e.y;
   const rem = Math.hypot(dx, dy);
 
-  if (!meta.aggro && rem <= 28) return "leak";
+  if (!activeLure && !meta.aggro && rem <= 28) return "leak";
 
   // Player contact lunge damage when aggroed (ground bugs cannot bite a player perched high on a hay bale/barrel; flyers still can!)
   const verticalReachOk = e.flying || p.y < 0.85;
-  if (meta.aggro && verticalReachOk && distToPlayer <= 1.65 + (e.r / WORLD_SCALE) * 0.6) {
+  if (!activeLure && meta.aggro && verticalReachOk && distToPlayer <= 1.65 + (e.r / WORLD_SCALE) * 0.6) {
     if (meta.meleeCd <= 0) {
       meta.meleeCd = 1.05;
       const contactDmg = e.boss ? 16 : e.kind === "beetle" ? 12 : 7;
@@ -1502,13 +1691,13 @@ export function spawnFpsPowerup(fps: FpsState, x: number, z: number, kind?: FpsP
   return pu;
 }
 
-/** FPS power-up drop chance: rare on small/regular bugs, higher on elites, guaranteed on bosses. */
+/** FPS power-up drop chance: genuinely rare random drops, weighted toward elites & bosses. */
 export function fpsPowerupDropChance(kind: string, boss = false): number {
-  if (boss || kind === "king" || kind === "joe") return 1.0;
-  if (kind === "queen") return 0.6;
-  if (kind === "beetle") return 0.25;
-  if (kind === "caterpillar" || kind === "locust" || kind === "mildew") return 0.07;
-  return 0.025; // mite, aphid, inchworm, gnat and other small pests
+  if (boss || kind === "king" || kind === "joe") return 0.45;
+  if (kind === "queen") return 0.12;
+  if (kind === "beetle") return 0.09;
+  if (kind === "caterpillar" || kind === "locust" || kind === "mildew") return 0.018;
+  return 0.008; // mite, aphid, inchworm, gnat and other small pests
 }
 
 export function maybeDropPowerup(fps: FpsState, e: FpsSimEnemy): void {
@@ -1578,5 +1767,132 @@ export function updateFpsBurrowAlerts(
     const anySpawned = active.some((i) => fps.burrowActiveT[i] > 0);
     fps.spawnCallout = (anySpawned || info.waving ? "Bugs emerging from " : "Bugs will emerge from ") + list + "!";
     fps.spawnCalloutT = 6.0;
+  }
+}
+
+/** Launch a Neem Frag Grenade or Sweet Bud Lure (farm monkey bomb) in a 3D arc. */
+export function throwFpsConsumable(fps: FpsState, kind: FpsConsumableKind): FpsThrowable | null {
+  if (kind === "grenade") {
+    if (fps.gun.grenades <= 0) {
+      fps.hintText = "No Neem Frag Grenades left! Buy more inside Cowboy John Shop.";
+      fps.hintT = 1.8;
+      return null;
+    }
+    fps.gun.grenades -= 1;
+  } else {
+    if (fps.gun.lures <= 0) {
+      fps.hintText = "No Sweet Bud Lures left! Buy more inside Cowboy John Shop.";
+      fps.hintT = 1.8;
+      return null;
+    }
+    fps.gun.lures -= 1;
+  }
+  const p = fps.player;
+  const fwd = cameraForward(p.yaw, p.pitch);
+  const speed = kind === "grenade" ? 16.5 : 13.5;
+  const th: FpsThrowable = {
+    id: fps.nextThrowId++,
+    kind,
+    x: p.x + fwd.x * 0.85,
+    y: EYE_HEIGHT + p.y - 0.12 + fwd.y * 0.6,
+    z: p.z + fwd.z * 0.85,
+    vx: fwd.x * speed,
+    vy: Math.max(2.2, fwd.y * speed + 4.8),
+    vz: fwd.z * speed,
+    landed: false,
+    fuseT: 0,
+    fuseMax: kind === "grenade" ? 1.2 : 4.5,
+  };
+  fps.throwables.push(th);
+  fps.hintText = kind === "grenade" ? "Threw Neem Frag Grenade!" : "Threw Sweet Bud Lure — pests incoming!";
+  fps.hintT = 1.8;
+  return th;
+}
+
+/** Step active 3D throwables (arc physics, Sweet Bud Lure countdown, and AoE explosion). */
+export function stepFpsThrowables(
+  fps: FpsState,
+  enemies: FpsSimEnemy[],
+  dt: number,
+  time: number,
+  cb: FireGunCallbacks,
+): void {
+  for (let i = fps.throwables.length - 1; i >= 0; i--) {
+    const th = fps.throwables[i];
+    if (!th.landed) {
+      th.vy -= 18.0 * dt;
+      th.x = clampNum(th.x + th.vx * dt, 2.0, FIELD_W - 2.0);
+      th.z = clampNum(th.z + th.vz * dt, 2.0, FIELD_D - 2.0);
+      th.y += th.vy * dt;
+      if (th.y <= 0.24) {
+        th.y = 0.24;
+        th.vx = 0; th.vy = 0; th.vz = 0;
+        th.landed = true;
+        if (th.kind === "grenade") {
+          th.fuseT = Math.max(th.fuseT, th.fuseMax - 0.32);
+        }
+      }
+      if (th.kind === "grenade") th.fuseT += dt;
+    } else {
+      th.fuseT += dt;
+    }
+
+    if (th.fuseT >= th.fuseMax) {
+      // Detonate!
+      const isLure = th.kind === "lure";
+      const radius = isLure ? 8.5 : 6.8;
+      const baseDmg = (isLure ? 135 : 85) * (1 + fps.gun.blessingBonusDmg);
+      const blastColors = isLure ? ["#90ff48", "#ffd84a", "#ff5228"] : ["#ff6828", "#ffbb33", "#6ae848"];
+
+      // Burst explosion particles
+      const pCount = isLure ? 28 : 22;
+      for (let k = 0; k < pCount; k++) {
+        const ang = (k / pCount) * Math.PI * 2 + (k % 3) * 0.25;
+        const spd = 3.5 + (k % 5) * 1.4;
+        fps.particles.push({
+          x: th.x, y: th.y + 0.3, z: th.z,
+          vx: Math.cos(ang) * spd,
+          vy: 3.0 + (k % 4) * 1.3,
+          vz: Math.sin(ang) * spd,
+          t: 0,
+          max: 0.55 + (k % 3) * 0.12,
+          size: isLure ? 0.26 : 0.22,
+          color: blastColors[k % blastColors.length],
+        });
+      }
+
+      // AoE damage to all pests inside blast radius
+      for (const e of enemies) {
+        if (e.hp <= 0) continue;
+        const ex = simToFpsX(e.x);
+        const ez = simToFpsZ(e.y);
+        const d = Math.hypot(ex - th.x, ez - th.z);
+        if (d <= radius) {
+          const falloff = 1 - (d / radius) * 0.35;
+          const dmg = Math.max(12, Math.round(baseDmg * falloff));
+          const killed = cb.damageEnemy(e, dmg, 4, 1.0);
+          const ey = getEnemy3DHeight(e, fps.enemyMeta.get(e.id), time);
+          fps.damageNumbers.push({
+            x: ex, y: ey + 0.55, z: ez,
+            text: String(dmg),
+            crit: isLure,
+            kill: killed,
+            t: 0, max: 0.85,
+            drift: ((e.id % 5) - 2) * 0.12,
+          });
+          for (let h = 0; h < 6; h++) {
+            const a = (h / 6) * Math.PI * 2;
+            fps.particles.push({
+              x: ex, y: ey, z: ez,
+              vx: Math.cos(a) * 2.5, vy: 2.2, vz: Math.sin(a) * 2.5,
+              t: 0, max: 0.4, size: 0.12, color: "#e82820",
+            });
+          }
+          if (killed) cb.onEnemyKilled?.(e);
+        }
+      }
+
+      fps.throwables.splice(i, 1);
+    }
   }
 }

@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  FPS_CONSUMABLES,
   FPS_POWERUP_DEFS,
   FPS_SHOP_TIERS,
+  FPS_WALL_TIERS,
   FPS_WEAPONS,
   FPS_WEAPON_MAP,
   GUN_UPGRADES,
@@ -77,6 +79,7 @@ export interface FpsHudProps {
   speedT: number;
   nearShop: boolean;
   wallCount: number;
+  reloadingT: number;
   hitMarkerT: number;
   hitCrit: boolean;
   aiming: boolean;
@@ -107,6 +110,12 @@ export interface FpsHudProps {
   onBuyFertilizer: () => void;
   onBuyMedkit: () => void;
   onBuyOverdrive: () => void;
+  onBuyAmmoCurrent: () => void;
+  onBuyAmmoAll: () => void;
+  onBuyConsumable: (kind: "grenade" | "lure") => void;
+  onUpgradeWalls: () => void;
+  onReload: () => void;
+  onThrowConsumable: (kind: "grenade" | "lure") => void;
   onSelectTowerToPlace: (kind: string | null) => void;
   onConfirmPlace: () => void;
   onUpgradeTower: (id: number, path: 0 | 1) => void;
@@ -197,13 +206,25 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
     props.onTouchMove(dx / maxR, dy / maxR);
   };
 
-  const activeWeapon = FPS_WEAPON_MAP[props.gun.weapon] ?? FPS_WEAPON_MAP.revolver;
-  const wallDef = getWallTierDef(props.gun.shopTier);
+  const activeWeapon = FPS_WEAPON_MAP[props.gun.weapon] ?? FPS_WEAPON_MAP.pistol;
+  const curMag = props.gun.ammoMag[activeWeapon.id] ?? activeWeapon.magSize;
+  const curRes = props.gun.ammoReserve[activeWeapon.id] ?? activeWeapon.maxReserve;
+  const wallDef = getWallTierDef(props.gun.wallTier);
+  const nextWallTier = FPS_WALL_TIERS.find((t) => t.tier === props.gun.wallTier + 1) ?? null;
   const nextShopTier = FPS_SHOP_TIERS.find((t) => t.tier === props.gun.shopTier + 1) ?? null;
   const supplyDisc = props.gun.shopTier >= 3 ? 0.85 : 1.0;
   const fertCost = Math.round(120 * supplyDisc);
   const medCost = Math.round(90 * supplyDisc);
   const overCost = Math.round(150 * supplyDisc);
+  const ammoCurCost = Math.max(10, Math.round(activeWeapon.ammoRefillCost * supplyDisc));
+  const ammoNeedCur = curMag < activeWeapon.magSize || curRes < activeWeapon.maxReserve;
+  const ammoAllNeed = props.gun.ownedWeapons.some((wid) => {
+    const wd = FPS_WEAPON_MAP[wid];
+    return wd && ((props.gun.ammoMag[wid] ?? wd.magSize) < wd.magSize || (props.gun.ammoReserve[wid] ?? wd.maxReserve) < wd.maxReserve);
+  });
+  const ammoAllCost = Math.max(15, Math.round(props.gun.ownedWeapons.reduce((acc, wid) => acc + (FPS_WEAPON_MAP[wid]?.ammoRefillCost ?? 20), 0) * 0.75 * supplyDisc));
+  const grenCost = Math.round(FPS_CONSUMABLES.grenade.cost * supplyDisc);
+  const lureCost = Math.round(FPS_CONSUMABLES.lure.cost * supplyDisc);
   const hpPct = Math.max(0, Math.min(100, (props.playerHp / Math.max(1, props.playerMaxHp)) * 100));
 
   const activeBuffs: { label: string; secs: number; color: string }[] = [];
@@ -245,10 +266,25 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
             type="button"
             data-testid="fps-weapon-pill"
             onClick={props.onCycleWeapon}
-            title="Switch gun (Q / 1-5 / D-Pad)"
+            title="Switch gun (C / 1-5 / D-Pad)"
             style={{ ...pillBtn, padding: "5px 9px", fontSize: 11, background: "rgba(44,32,20,0.88)", borderColor: "#d8a848" }}
           >
             🔫 {activeWeapon.short} ({props.gun.ownedWeapons.length})
+          </button>
+          <button
+            type="button"
+            data-testid="fps-ammo-pill"
+            onClick={props.onReload}
+            title="Reload (R / X)"
+            style={{
+              ...pillBtn,
+              padding: "5px 9px",
+              fontSize: 11,
+              background: props.reloadingT > 0 ? "rgba(120,76,18,0.92)" : curMag === 0 ? "rgba(120,26,18,0.92)" : "rgba(32,24,16,0.88)",
+              borderColor: props.reloadingT > 0 ? "#ffd258" : curMag === 0 ? "#ff6850" : "rgba(243,230,200,0.3)",
+            }}
+          >
+            {props.reloadingT > 0 ? "⟳ RELOADING..." : "🔸 " + curMag + " / " + curRes + " (R)"}
           </button>
           {props.strainName && (
             <div style={{ fontSize: 11, fontWeight: 700, color: "#d8f0b8", background: "rgba(34,54,24,0.84)", padding: "5px 8px", borderRadius: 9, border: "1px solid rgba(150,210,100,0.35)" }}>
@@ -276,8 +312,19 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
               ▶ Start Wave {props.wave}
             </button>
           )}
-          <button type="button" data-testid="fps-shop-btn" onClick={() => props.onSetShopOpen(!props.shopOpen)} style={{ ...pillBtn, background: "#7c521c", borderColor: "#e0b050" }}>
-            🛒 Shop T{props.gun.shopTier} (Y)
+          <button
+            type="button"
+            data-testid="fps-shop-btn"
+            data-in-shop={props.nearShop ? "1" : "0"}
+            onClick={() => props.onSetShopOpen(!props.shopOpen)}
+            style={{
+              ...pillBtn,
+              background: props.nearShop ? "#7c521c" : "rgba(52,38,26,0.78)",
+              borderColor: props.nearShop ? "#f0c25a" : "rgba(210,175,115,0.35)",
+              opacity: props.nearShop ? 1 : 0.85,
+            }}
+          >
+            {props.nearShop ? "🛒 Shop T" + props.gun.shopTier + " (Y)" : "🏚 Walk into Shop"}
           </button>
           <button type="button" data-testid="fps-look-btn" onClick={() => props.onSetLookOpen(!props.lookOpen)} style={pillBtn}>
             🎮 Look
@@ -425,7 +472,33 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
                 </button>
               </div>
             )}
-            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                data-testid="fps-throw-grenade"
+                onClick={() => props.onThrowConsumable("grenade")}
+                title="Throw Neem Frag Grenade (G / LB)"
+                style={{ ...pillBtn, padding: "6px 9px", fontSize: 11, background: props.gun.grenades > 0 ? "rgba(116,56,18,0.92)" : "rgba(38,28,20,0.68)", borderColor: props.gun.grenades > 0 ? "#ff9838" : "rgba(243,230,200,0.22)" }}
+              >
+                💣 Frag ×{props.gun.grenades} (G)
+              </button>
+              <button
+                type="button"
+                data-testid="fps-throw-lure"
+                onClick={() => props.onThrowConsumable("lure")}
+                title="Throw Sweet Bud Lure Monkey Bomb (Q / RB)"
+                style={{ ...pillBtn, padding: "6px 9px", fontSize: 11, background: props.gun.lures > 0 ? "rgba(42,96,34,0.92)" : "rgba(38,28,20,0.68)", borderColor: props.gun.lures > 0 ? "#8cf058" : "rgba(243,230,200,0.22)" }}
+              >
+                🌿 Lure ×{props.gun.lures} (Q)
+              </button>
+              <button
+                type="button"
+                data-testid="fps-reload-btn"
+                onClick={props.onReload}
+                style={{ ...pillBtn, padding: "6px 9px", fontSize: 11, background: "rgba(54,42,26,0.88)", borderColor: "#e8c468" }}
+              >
+                RELOAD (R)
+              </button>
               <button
                 type="button"
                 data-testid="fps-jump-btn"
@@ -481,7 +554,7 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
                 display: "flex", alignItems: "center", gap: 4,
               }}
             >
-              <span>🧱 Wall T{wallDef.tier} · {"$"}{wallDef.cost}</span>
+              <span>🧱 Wall Lv{wallDef.tier} · {"$"}{wallDef.cost}</span>
             </button>
             {props.towerOptions.map((tw) => {
               const sel = props.buildActive && props.buildKind === tw.id;
@@ -614,19 +687,32 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
 
             {shopTab === "towers" && (
               <div style={{ display: "grid", gap: 5 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "#3c2b1a", padding: "8px 10px", borderRadius: 10, border: "1px solid #c89b44" }}>
-                  <div>
-                    <div style={{ fontWeight: 800, fontSize: 13 }}>🧱 {wallDef.name} ({wallDef.hp} HP) · {props.wallCount} placed</div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, background: "#3c2b1a", padding: "8px 10px", borderRadius: 10, border: "1px solid #c89b44", flexWrap: "wrap" }}>
+                  <div style={{ flex: 1, minWidth: 180 }}>
+                    <div style={{ fontWeight: 800, fontSize: 13 }}>🧱 Lv {props.gun.wallTier} · {wallDef.name} ({wallDef.hp} HP) · {props.wallCount} placed</div>
                     <div style={{ fontSize: 11, opacity: 0.85 }}>{wallDef.desc}</div>
                   </div>
-                  <button
-                    type="button"
-                    data-testid="fps-equip-wall"
-                    onClick={() => { props.onSelectTowerToPlace("wall"); props.onSetShopOpen(false); }}
-                    style={{ ...pillBtn, background: props.cash >= wallDef.cost ? "#3f8a28" : "#44362a" }}
-                  >
-                    Build {"$"}{wallDef.cost}
-                  </button>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      data-testid="fps-equip-wall"
+                      onClick={() => { props.onSelectTowerToPlace("wall"); props.onSetShopOpen(false); }}
+                      style={{ ...pillBtn, background: props.cash >= wallDef.cost ? "#3f8a28" : "#44362a" }}
+                    >
+                      Build {"$"}{wallDef.cost}
+                    </button>
+                    {nextWallTier && (
+                      <button
+                        type="button"
+                        data-testid="buy-wall-upgrade"
+                        disabled={props.cash < nextWallTier.upgradeCost}
+                        onClick={props.onUpgradeWalls}
+                        style={{ ...pillBtn, background: props.cash >= nextWallTier.upgradeCost ? "#7c521c" : "#44362a", borderColor: props.cash >= nextWallTier.upgradeCost ? "#f0c25a" : "#665" }}
+                      >
+                        Upgrade ALL → Lv {nextWallTier.tier} ({"$"}{nextWallTier.upgradeCost})
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div style={{ fontSize: 12, opacity: 0.85 }}>Place a new tower in 3D:</div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -657,25 +743,53 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
             )}
 
             {shopTab === "supplies" && (
-              <div style={{ display: "grid", gap: 5 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "#35261a", padding: "8px 10px", borderRadius: 10 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, background: "#35261a", padding: "6px 8px", borderRadius: 8 }}>
                   <div>
-                    <div style={{ fontWeight: 800, fontSize: 13 }}>🌱 Organic Fertilizer</div>
-                    <div style={{ fontSize: 11, opacity: 0.82 }}>Restores +5 hemp plant lives (up to max).</div>
+                    <div style={{ fontWeight: 800, fontSize: 12 }}>🔸 Refill {activeWeapon.short}</div>
+                    <div style={{ fontSize: 10, opacity: 0.82 }}>Full mag & reserve ({curMag}/{curRes})</div>
+                  </div>
+                  <button type="button" data-testid="buy-ammo-current" disabled={!ammoNeedCur || props.cash < ammoCurCost} onClick={props.onBuyAmmoCurrent} style={{ ...pillBtn, background: ammoNeedCur && props.cash >= ammoCurCost ? "#3f8a28" : "#44362a" }}>{ammoNeedCur ? "$" + ammoCurCost : "FULL"}</button>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, background: "#35261a", padding: "6px 8px", borderRadius: 8 }}>
+                  <div>
+                    <div style={{ fontWeight: 800, fontSize: 12 }}>📦 Refill All Guns</div>
+                    <div style={{ fontSize: 10, opacity: 0.82 }}>Top off every owned gun (25% bulk deal)</div>
+                  </div>
+                  <button type="button" data-testid="buy-ammo-all" disabled={!ammoAllNeed || props.cash < ammoAllCost} onClick={props.onBuyAmmoAll} style={{ ...pillBtn, background: ammoAllNeed && props.cash >= ammoAllCost ? "#3f8a28" : "#44362a" }}>{ammoAllNeed ? "$" + ammoAllCost : "FULL"}</button>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, background: "#35261a", padding: "6px 8px", borderRadius: 8 }}>
+                  <div>
+                    <div style={{ fontWeight: 800, fontSize: 12 }}>💣 Neem Frag ({props.gun.grenades}/{FPS_CONSUMABLES.grenade.maxCarry})</div>
+                    <div style={{ fontSize: 10, opacity: 0.82 }}>Throwable AoE pest grenade (G / LB)</div>
+                  </div>
+                  <button type="button" data-testid="buy-grenade" disabled={props.gun.grenades >= FPS_CONSUMABLES.grenade.maxCarry || props.cash < grenCost} onClick={() => props.onBuyConsumable("grenade")} style={{ ...pillBtn, background: props.gun.grenades < FPS_CONSUMABLES.grenade.maxCarry && props.cash >= grenCost ? "#3f8a28" : "#44362a" }}>{"$"}{grenCost}</button>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, background: "#35261a", padding: "6px 8px", borderRadius: 8 }}>
+                  <div>
+                    <div style={{ fontWeight: 800, fontSize: 12 }}>🌿 Sweet Bud Lure ({props.gun.lures}/{FPS_CONSUMABLES.lure.maxCarry})</div>
+                    <div style={{ fontSize: 10, opacity: 0.82 }}>Attracts pests 4.5s then explodes! (Q / RB)</div>
+                  </div>
+                  <button type="button" data-testid="buy-lure" disabled={props.gun.lures >= FPS_CONSUMABLES.lure.maxCarry || props.cash < lureCost} onClick={() => props.onBuyConsumable("lure")} style={{ ...pillBtn, background: props.gun.lures < FPS_CONSUMABLES.lure.maxCarry && props.cash >= lureCost ? "#3f8a28" : "#44362a" }}>{"$"}{lureCost}</button>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, background: "#35261a", padding: "6px 8px", borderRadius: 8 }}>
+                  <div>
+                    <div style={{ fontWeight: 800, fontSize: 12 }}>🌱 Organic Fertilizer</div>
+                    <div style={{ fontSize: 10, opacity: 0.82 }}>Restores +15 hemp plant lives.</div>
                   </div>
                   <button type="button" data-testid="buy-fertilizer" disabled={props.cash < fertCost || props.lives >= props.maxLives} onClick={props.onBuyFertilizer} style={{ ...pillBtn, background: props.cash >= fertCost && props.lives < props.maxLives ? "#3f8a28" : "#44362a" }}>{"$"}{fertCost}</button>
                 </div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "#35261a", padding: "8px 10px", borderRadius: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, background: "#35261a", padding: "6px 8px", borderRadius: 8 }}>
                   <div>
-                    <div style={{ fontWeight: 800, fontSize: 13 }}>🩹 Ranch Medkit</div>
-                    <div style={{ fontSize: 11, opacity: 0.82 }}>Restores +50 player HP right away.</div>
+                    <div style={{ fontWeight: 800, fontSize: 12 }}>🩹 Ranch Medkit</div>
+                    <div style={{ fontSize: 10, opacity: 0.82 }}>Restores +50 player HP.</div>
                   </div>
                   <button type="button" data-testid="buy-medkit" disabled={props.cash < medCost || props.playerHp >= props.playerMaxHp} onClick={props.onBuyMedkit} style={{ ...pillBtn, background: props.cash >= medCost && props.playerHp < props.playerMaxHp ? "#3f8a28" : "#44362a" }}>{"$"}{medCost}</button>
                 </div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "#35261a", padding: "8px 10px", borderRadius: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, background: "#35261a", padding: "6px 8px", borderRadius: 8, gridColumn: "1 / -1" }}>
                   <div>
-                    <div style={{ fontWeight: 800, fontSize: 13 }}>⚡ Gun Overdrive</div>
-                    <div style={{ fontSize: 11, opacity: 0.82 }}>+65% fire rate & +50% gun damage for 15 seconds.</div>
+                    <div style={{ fontWeight: 800, fontSize: 12 }}>⚡ Gun Overdrive</div>
+                    <div style={{ fontSize: 10, opacity: 0.82 }}>+65% fire rate & +50% gun damage for 15 seconds.</div>
                   </div>
                   <button type="button" data-testid="buy-overdrive" disabled={props.cash < overCost} onClick={props.onBuyOverdrive} style={{ ...pillBtn, background: props.cash >= overCost ? "#7c521c" : "#44362a" }}>{"$"}{overCost}</button>
                 </div>

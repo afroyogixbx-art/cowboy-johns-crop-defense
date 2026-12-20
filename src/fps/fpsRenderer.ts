@@ -116,7 +116,7 @@ export class FpsWorldRenderer {
   private camera: THREE.PerspectiveCamera;
   private gunGroup: THREE.Group;
   private weaponMeshes = new Map<FpsWeaponId, THREE.Group>();
-  private activeWeaponId: FpsWeaponId = "revolver";
+  private activeWeaponId: FpsWeaponId = "pistol";
   private muzzleMesh: THREE.Mesh;
   private scopeMesh: THREE.Mesh;
   private plantGroup: THREE.Group;
@@ -138,6 +138,7 @@ export class FpsWorldRenderer {
   private wallVisuals = new Map<number, WallVisual>();
   private cropVisuals = new Map<number, THREE.Group>();
   private powerupVisuals = new Map<number, THREE.Group>();
+  private throwableVisuals = new Map<number, { group: THREE.Group; ring?: THREE.Mesh; core?: THREE.Mesh }>();
   private tracerGroup: THREE.Group;
   private shotGroup: THREE.Group;
   private projGroup: THREE.Group;
@@ -734,28 +735,33 @@ export class FpsWorldRenderer {
     const make = (id: FpsWeaponId, build: (g: THREE.Group) => void): void => {
       const g = new THREE.Group();
       build(g);
-      g.visible = id === "revolver";
+      g.visible = id === "pistol";
       root.add(g);
       this.weaponMeshes.set(id, g);
     };
 
-    // 1. Farm Revolver
-    make("revolver", (g) => {
-      const grip = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.14, 0.11), wood);
-      grip.position.set(0, -0.07, 0.12);
-      grip.rotation.x = 0.3;
+    // 1. Farm Pistol — true compact handgun silhouette (short slide, angled grip, trigger guard, iron sights)
+    make("pistol", (g) => {
+      const grip = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.145, 0.082), wood);
+      grip.position.set(0, -0.085, 0.065);
+      grip.rotation.x = 0.26;
       g.add(grip);
-      const frame = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.085, 0.24), brass);
-      frame.position.set(0, 0, 0);
-      g.add(frame);
-      const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.09, 10), steel);
-      cyl.rotation.x = Math.PI / 2;
-      cyl.position.set(0, 0.01, -0.02);
-      g.add(cyl);
-      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.028, 0.44, 10), darkMetal);
-      barrel.rotation.x = Math.PI / 2;
-      barrel.position.set(0, 0.028, -0.30);
-      g.add(barrel);
+      const lower = new THREE.Mesh(new THREE.BoxGeometry(0.054, 0.036, 0.21), darkMetal);
+      lower.position.set(0, -0.005, -0.015);
+      g.add(lower);
+      const slide = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.052, 0.23), steel);
+      slide.position.set(0, 0.032, -0.025);
+      g.add(slide);
+      const muzzleTip = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.015, 0.035, 10), darkMetal);
+      muzzleTip.rotation.x = Math.PI / 2;
+      muzzleTip.position.set(0, 0.032, -0.15);
+      g.add(muzzleTip);
+      const guard = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.042, 0.062), darkMetal);
+      guard.position.set(0, -0.042, -0.01);
+      g.add(guard);
+      const frontSight = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.016, 0.016), brass);
+      frontSight.position.set(0, 0.064, -0.125);
+      g.add(frontSight);
     });
 
     // 2. Buckshot Shotgun (twin side-by-side barrels)
@@ -892,17 +898,20 @@ export class FpsWorldRenderer {
       this.activeWeaponId = inp.fps.gun.weapon;
     }
 
-    // Gun viewmodel animation (recoil + gun-smack melee bash swing!)
+    // Gun viewmodel animation (recoil + reload dip + gun-smack melee bash swing!)
     const meleeSwing = p.meleeT > 0 ? Math.sin((p.meleeT / 0.28) * Math.PI) : 0;
+    const reloadDip = p.reloadingT > 0 && p.reloadingMax > 0
+      ? Math.sin((1 - p.reloadingT / p.reloadingMax) * Math.PI)
+      : 0;
     this.gunGroup.position.set(
       (p.aiming ? 0.14 : 0.32) + Math.cos(p.bob * 0.5) * 0.008 - meleeSwing * 0.42,
-      (p.aiming ? -0.22 : -0.28) + Math.abs(Math.sin(p.bob * 0.5)) * 0.008 + meleeSwing * 0.08,
+      (p.aiming ? -0.22 : -0.28) + Math.abs(Math.sin(p.bob * 0.5)) * 0.008 + meleeSwing * 0.08 - reloadDip * 0.18,
       -0.55 + p.recoil * 0.09 - meleeSwing * 0.22,
     );
     this.gunGroup.rotation.set(
-      p.recoil * 0.16 - meleeSwing * 0.35,
+      p.recoil * 0.16 - meleeSwing * 0.35 - reloadDip * 0.55,
       meleeSwing * 1.15,
-      meleeSwing * 0.65,
+      meleeSwing * 0.65 + reloadDip * 0.35,
     );
     this.muzzleMesh.visible = p.muzzleT > 0;
     this.muzzleMesh.rotation.z = inp.time * 40;
@@ -1058,6 +1067,11 @@ export class FpsWorldRenderer {
       if (w.hp <= 0) continue;
       wallIds.add(w.id);
       let wv = this.wallVisuals.get(w.id);
+      if (wv && wv.tier !== w.tier) {
+        this.scene.remove(wv.group);
+        for (const m of wv.mats) m.dispose();
+        wv = undefined;
+      }
       if (!wv) {
         wv = buildWallVisual(w.width, w.tier);
         this.scene.add(wv.group);
@@ -1092,6 +1106,69 @@ export class FpsWorldRenderer {
       if (!puIds.has(id)) {
         this.scene.remove(pm);
         this.powerupVisuals.delete(id);
+      }
+    }
+
+    // Sync 3D Throwables (Neem Frag Grenade + glowing spinning Sweet Bud Lure)
+    const thIds = new Set<number>();
+    for (const th of inp.fps.throwables) {
+      thIds.add(th.id);
+      let tv = this.throwableVisuals.get(th.id);
+      if (!tv) {
+        const g = new THREE.Group();
+        if (th.kind === "lure") {
+          const core = new THREE.Mesh(
+            new THREE.DodecahedronGeometry(0.32, 0),
+            new THREE.MeshStandardMaterial({ color: "#78f042", emissive: "#50d828", emissiveIntensity: 1.4, roughness: 0.35 }),
+          );
+          g.add(core);
+          const band = new THREE.Mesh(
+            new THREE.TorusGeometry(0.42, 0.055, 8, 16),
+            new THREE.MeshStandardMaterial({ color: "#ffd84a", emissive: "#ffb020", emissiveIntensity: 1.1 }),
+          );
+          band.rotation.x = Math.PI / 2;
+          g.add(band);
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(0.7, 1.05, 24),
+            new THREE.MeshBasicMaterial({ color: "#88ff44", side: THREE.DoubleSide, transparent: true, opacity: 0.7 }),
+          );
+          ring.rotation.x = -Math.PI / 2;
+          ring.position.y = -0.16;
+          g.add(ring);
+          tv = { group: g, ring, core };
+        } else {
+          const body = new THREE.Mesh(
+            new THREE.SphereGeometry(0.22, 10, 8),
+            new THREE.MeshStandardMaterial({ color: "#4e7c28", emissive: "#ff6a18", emissiveIntensity: 0.85, roughness: 0.4 }),
+          );
+          g.add(body);
+          tv = { group: g, core: body };
+        }
+        this.scene.add(g);
+        this.throwableVisuals.set(th.id, tv);
+      }
+      tv.group.position.set(th.x, th.y, th.z);
+      if (th.kind === "lure") {
+        const pulse = 1 + Math.sin(inp.time * 12) * 0.16;
+        if (tv.core) {
+          tv.core.rotation.y = inp.time * 5.5;
+          tv.core.scale.set(pulse, pulse, pulse);
+        }
+        if (tv.ring) {
+          const ph = (inp.time * 1.4) % 1;
+          const sc = 1 + ph * 3.8;
+          tv.ring.scale.set(sc, sc, 1);
+          (tv.ring.material as THREE.MeshBasicMaterial).opacity = th.landed ? (1 - ph) * 0.75 : 0;
+        }
+      } else {
+        tv.group.rotation.x = inp.time * 9;
+        tv.group.rotation.z = inp.time * 7;
+      }
+    }
+    for (const [id, tv] of this.throwableVisuals) {
+      if (!thIds.has(id)) {
+        this.scene.remove(tv.group);
+        this.throwableVisuals.delete(id);
       }
     }
 
@@ -1282,7 +1359,9 @@ export class FpsWorldRenderer {
       smokeWisps: this.johnSmokeWisps.length,
       burrows: this.burrowVisuals.length,
       walls: this.wallVisuals.size,
+      wallTiers: Array.from(this.wallVisuals.values()).map((wv) => wv.tier),
       powerups: this.powerupVisuals.size,
+      throwables: this.throwableVisuals.size,
       activeWeapon: this.activeWeaponId,
       towerMeshes,
     };
