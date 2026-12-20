@@ -14,11 +14,51 @@ import type {
 import { computeLookTargetVel, smoothLookVelocity } from "./fpsGamepad";
 import type { GamepadInputState } from "./fpsGamepad";
 
-export const WORLD_SCALE = 20; // 20 sim px = 1 meter -> 50m x 40m farm
-export const FIELD_W = 50;
-export const FIELD_D = 40;
+export const WORLD_SCALE = 20; // 20 sim px = 1 meter (sizes and the original 50m x 40m farm)
+/**
+ * First-person map enlargement. The original 50m x 40m farm (sim 0..1000 x 0..800) keeps its
+ * size and is centred inside a larger 90m x 72m field (1.8x in each dimension). Extra land is
+ * added on every side, so the sim coordinates of that outer land lie outside 0..WW / 0..WH.
+ */
+export const FPS_MAP_MUL = 1.8;
+export const FIELD_W = 50 * FPS_MAP_MUL; // 90 m
+export const FIELD_D = 40 * FPS_MAP_MUL; // 72 m
+export const FPS_OFF_X = (FIELD_W - 50) / 2; // 20 m of new land west of the old farm
+export const FPS_OFF_Z = (FIELD_D - 40) / 2; // 16 m of new land north of the old farm
+/** Sim px -> first-person meters. */
+export function simToFpsX(sx: number): number { return sx / WORLD_SCALE + FPS_OFF_X; }
+export function simToFpsZ(sy: number): number { return sy / WORLD_SCALE + FPS_OFF_Z; }
+/** First-person meters -> sim px. */
+export function fpsToSimX(x: number): number { return (x - FPS_OFF_X) * WORLD_SCALE; }
+export function fpsToSimZ(z: number): number { return (z - FPS_OFF_Z) * WORLD_SCALE; }
+/** Sim-space bounds of the enlarged first-person field (inside the fence). */
+export const FPS_SIM_BOUNDS = {
+  minX: fpsToSimX(1.0), maxX: fpsToSimX(FIELD_W - 1.0),
+  minY: fpsToSimZ(1.0), maxY: fpsToSimZ(FIELD_D - 1.0),
+};
+/** First-person pests are drawn this much larger (and scarier) than the original billboards. */
+export const FPS_PEST_SCALE = 1.35;
 export const EYE_HEIGHT = 1.65;
-export const PLANT_3D = { x: 958 / WORLD_SCALE, z: 408 / WORLD_SCALE };
+export const PLANT_3D = { x: simToFpsX(958), z: simToFpsZ(408) };
+
+/** Floating damage number shown where a player shot hit a pest (first-person only). */
+export interface FpsDamageNumber {
+  x: number; y: number; z: number;
+  text: string;
+  crit: boolean;
+  kill: boolean;
+  t: number;
+  max: number;
+  drift: number;
+}
+/** Small red hit particle (first-person only). */
+export interface FpsParticle {
+  x: number; y: number; z: number;
+  vx: number; vy: number; vz: number;
+  t: number;
+  max: number;
+  size: number;
+}
 
 export interface FpsTracer {
   x0: number; y0: number; z0: number;
@@ -66,6 +106,8 @@ export interface FpsState {
   gun: FpsGunState;
   build: FpsBuildState;
   tracers: FpsTracer[];
+  damageNumbers: FpsDamageNumber[];
+  particles: FpsParticle[];
   /** Per-enemy FPS spawn origin & flight altitude (keyed by enemy.id). */
   enemyMeta: Map<number, { sx: number; sy: number; flyY: number; weavePhase: number; totalD: number }>;
   padConnected: boolean;
@@ -77,8 +119,8 @@ export interface FpsState {
 export function createFpsState(gun?: Partial<FpsGunState>): FpsState {
   return {
     player: {
-      x: 37.5,
-      z: 20.4,
+      x: 37.5 + FPS_OFF_X,
+      z: 20.4 + FPS_OFF_Z,
       yaw: Math.PI / 2, // facing West (-X) across South Field toward incoming pests
       pitch: -0.04,
       vx: 0,
@@ -109,6 +151,8 @@ export function createFpsState(gun?: Partial<FpsGunState>): FpsState {
       lookedTowerId: null,
     },
     tracers: [],
+    damageNumbers: [],
+    particles: [],
     enemyMeta: new Map(),
     padConnected: false,
     padName: "",
@@ -287,12 +331,12 @@ export function stepPlayerMovementAndLook(
   p.z = clampNum(p.z + p.vz * dt, 2.2, FIELD_D - 2.2);
 
   // Keep player out of the barn footprint (x: 36..46.5, z: 0.9..8.4) and pond (x: 3.9, z: 20.9, r: 3.2)
-  if (p.x > 35.4 && p.x < 47.0 && p.z < 9.0) p.z = 9.0;
-  const pondDx = p.x - 3.9, pondDz = p.z - 20.9;
+  if (p.x > 35.4 + FPS_OFF_X && p.x < 47.0 + FPS_OFF_X && p.z < 9.0 + FPS_OFF_Z) p.z = 9.0 + FPS_OFF_Z;
+  const pondDx = p.x - (3.9 + FPS_OFF_X), pondDz = p.z - (20.9 + FPS_OFF_Z);
   const pondD = Math.hypot(pondDx, pondDz);
   if (pondD < 3.6 && pondD > 0.01) {
-    p.x = 3.9 + (pondDx / pondD) * 3.6;
-    p.z = 20.9 + (pondDz / pondD) * 3.6;
+    p.x = 3.9 + FPS_OFF_X + (pondDx / pondD) * 3.6;
+    p.z = 20.9 + FPS_OFF_Z + (pondDz / pondD) * 3.6;
   }
 
   // Subtle walk bob
@@ -312,6 +356,42 @@ export function stepPlayerMovementAndLook(
     fps.tracers[i].t += dt;
     if (fps.tracers[i].t >= fps.tracers[i].max) fps.tracers.splice(i, 1);
   }
+  for (let i = fps.damageNumbers.length - 1; i >= 0; i--) {
+    const d = fps.damageNumbers[i];
+    d.t += dt;
+    d.y += dt * 1.6;
+    if (d.t >= d.max) fps.damageNumbers.splice(i, 1);
+  }
+  for (let i = fps.particles.length - 1; i >= 0; i--) {
+    const q = fps.particles[i];
+    q.t += dt;
+    q.vy -= dt * 7.5;
+    q.x += q.vx * dt; q.y += q.vy * dt; q.z += q.vz * dt;
+    if (q.t >= q.max) fps.particles.splice(i, 1);
+  }
+}
+
+/** Record a player gun hit: a floating damage number plus a small burst of red particles. */
+export function addFpsHitEffect(fps: FpsState, x: number, y: number, z: number, amount: number, crit: boolean, kill: boolean): void {
+  const shown = Math.max(1, Math.round(amount));
+  fps.damageNumbers.push({
+    x: x + (Math.random() - 0.5) * 0.3, y: y + 0.9, z,
+    text: String(shown), crit, kill, t: 0, max: crit ? 1.05 : 0.85,
+    drift: (Math.random() - 0.5) * 0.6,
+  });
+  if (fps.damageNumbers.length > 40) fps.damageNumbers.splice(0, fps.damageNumbers.length - 40);
+  const n = kill ? 12 : 7;
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 1.2 + Math.random() * 2.2;
+    fps.particles.push({
+      x, y, z,
+      vx: Math.cos(a) * sp, vy: 1.0 + Math.random() * 2.4, vz: Math.sin(a) * sp,
+      t: 0, max: 0.32 + Math.random() * 0.28,
+      size: 0.16 + Math.random() * 0.08,
+    });
+  }
+  if (fps.particles.length > 300) fps.particles.splice(0, fps.particles.length - 300);
 }
 
 /**
@@ -334,8 +414,8 @@ export function updateFpsAimTargets(
   }
   const gx = clampNum(p.x + fwd.x * dist, 1.5, FIELD_W - 1.5);
   const gz = clampNum(p.z + fwd.z * dist, 1.5, FIELD_D - 1.5);
-  fps.build.previewX = gx * WORLD_SCALE;
-  fps.build.previewY = gz * WORLD_SCALE;
+  fps.build.previewX = fpsToSimX(gx);
+  fps.build.previewY = fpsToSimZ(gz);
   fps.build.valid = fps.build.active && !!fps.build.towerKind
     ? canPlaceFn(fps.build.towerKind, fps.build.previewX, fps.build.previewY)
     : false;
@@ -344,8 +424,8 @@ export function updateFpsAimTargets(
   let bestId: number | null = null;
   let bestScore = 0.96; // min dot product (~16 deg cone)
   for (const tw of towers) {
-    const tx = tw.x / WORLD_SCALE;
-    const tz = tw.y / WORLD_SCALE;
+    const tx = simToFpsX(tw.x);
+    const tz = simToFpsZ(tw.y);
     const ty = 0.9;
     const dx = tx - p.x;
     const dy = ty - EYE_HEIGHT;
@@ -418,10 +498,10 @@ export function fireFpsGun(
     for (const e of enemies) {
       if (e.hp <= 0) continue;
       const meta = fps.enemyMeta.get(e.id);
-      const ex = e.x / WORLD_SCALE;
+      const ex = simToFpsX(e.x);
       const ey = getEnemy3DHeight(e, meta, time);
-      const ez = e.y / WORLD_SCALE;
-      const hr = Math.max(0.58, (e.r / WORLD_SCALE) * 1.45) * (e.flying ? 1.25 : 1.0);
+      const ez = simToFpsZ(e.y);
+      const hr = Math.max(0.58, (e.r / WORLD_SCALE) * 1.45) * (e.flying ? 1.25 : 1.0) * FPS_PEST_SCALE;
 
       const ocx = ex - p.x;
       const ocy = ey - EYE_HEIGHT;
@@ -456,7 +536,9 @@ export function fireFpsGun(
         hitEnemy.calmT = Math.max(hitEnemy.calmT ?? 0, 2.0);
       }
 
+      const hpBefore = hitEnemy.hp;
       const killed = cb.damageEnemy(hitEnemy, perPelletDmg, pierce, bonusMul);
+      addFpsHitEffect(fps, hitPos.x, hitPos.y, hitPos.z, Math.max(0, hpBefore - hitEnemy.hp), isCrit, killed);
       if (killed) {
         totalKills += 1;
         p.killsByGun += 1;
@@ -468,12 +550,14 @@ export function fireFpsGun(
         for (const o of enemies) {
           if (o.id === hitEnemy.id || o.hp <= 0) continue;
           if (o.camo && fps.gun.scope < 1 && !cb.isCamoDetected(o)) continue;
-          const ox = o.x / WORLD_SCALE, oz = o.y / WORLD_SCALE;
+          const ox = simToFpsX(o.x), oz = simToFpsZ(o.y);
           const oy = getEnemy3DHeight(o, fps.enemyMeta.get(o.id), time);
           if (Math.hypot(ox - hitPos.x, oy - hitPos.y, oz - hitPos.z) <= splashR) {
             o.slow = Math.max(o.slow, 0.25);
             o.slowT = Math.max(o.slowT, 1.4);
+            const oHpBefore = o.hp;
             const sk = cb.damageEnemy(o, perPelletDmg * 0.55, pierce, 1.0);
+            addFpsHitEffect(fps, ox, oy, oz, Math.max(0, oHpBefore - o.hp), false, sk);
             if (sk) {
               totalKills += 1;
               p.killsByGun += 1;
@@ -509,13 +593,19 @@ export function ensureFpsEnemyMeta(
   const existing = fps.enemyMeta.get(e.id);
   if (existing) return existing;
   const hash = ((e.id * 2654435761) >>> 0) / 4294967295;
+  const hash2 = ((e.id * 40503 + 7919) % 1000) / 1000;
   const edge = e.id % 5;
-  let sx = 35;
-  let sy = 120 + hash * 560;
-  if (edge === 1) { sx = 80 + hash * 420; sy = 60; }
-  else if (edge === 2) { sx = 80 + hash * 420; sy = 740; }
-  else if (edge === 3) { sx = 40; sy = 180 + hash * 440; }
-  else if (edge === 4) { sx = 120 + hash * 220; sy = 100 + hash * 600; }
+  // Spawn just inside the enlarged fence, in first-person meters, then convert to sim px.
+  // The plant sits near the east side, so pests mostly pour in from the west, north and south.
+  const inW = FIELD_W - 5, inD = FIELD_D - 5;
+  let mx = 3.5;
+  let mz = 5 + hash * (inD - 5);
+  if (edge === 1) { mx = 5 + hash * (inW - 12); mz = 3.5; }
+  else if (edge === 2) { mx = 5 + hash * (inW - 12); mz = FIELD_D - 3.5; }
+  else if (edge === 3) { mx = 3.0; mz = 8 + hash * (FIELD_D - 16); }
+  else if (edge === 4) { mx = 6 + hash * (FIELD_W * 0.3); mz = 5 + hash2 * (FIELD_D - 10); }
+  let sx = fpsToSimX(mx);
+  let sy = fpsToSimZ(mz);
   if (e.dist > 40 && e.x > 60) {
     sx = e.x;
     sy = e.y;

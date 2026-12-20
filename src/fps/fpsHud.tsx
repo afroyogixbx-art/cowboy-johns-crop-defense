@@ -43,6 +43,9 @@ export interface FpsHudProps {
   hitCrit: boolean;
   aiming: boolean;
   padConnected: boolean;
+  padName?: string;
+  /** Draws Cowboy John's existing portrait (passed in so the shop matches his in-game look). */
+  drawJohn?: (c: CanvasRenderingContext2D, w: number, h: number, t: number) => void;
   hintText: string;
   buildActive: boolean;
   buildKind: string | null;
@@ -52,6 +55,8 @@ export interface FpsHudProps {
   placedTowers: FpsPlacedTowerInfo[];
   lookSettings: FpsLookSettings;
   shopOpen: boolean;
+  /** Landscape phones/tablets: show gun upgrades in two columns so they fit with Cowboy John. */
+  shopWide?: boolean;
   lookOpen: boolean;
   inspectTower: FpsPlacedTowerInfo | null;
   onSetShopOpen: (open: boolean) => void;
@@ -160,9 +165,13 @@ export function FpsHud(props: FpsHudProps) {
             🌿 {props.strainName}{props.overdriveT > 0 ? " · ⚡" + Math.ceil(props.overdriveT) + "s" : ""}
           </div>
         )}
-        {props.padConnected && (
-          <div data-testid="fps-pad-badge" style={{ fontSize: 11, fontWeight: 700, color: "#88f098", background: "rgba(24,50,28,0.85)", padding: "5px 8px", borderRadius: 9, border: "1px solid rgba(110,220,120,0.5)" }}>
-            🎮 Controller
+        {props.padConnected ? (
+          <div data-testid="fps-pad-badge" data-connected="1" style={{ fontSize: 11, fontWeight: 700, color: "#88f098", background: "rgba(24,50,28,0.85)", padding: "5px 8px", borderRadius: 9, border: "1px solid rgba(110,220,120,0.5)" }}>
+            🎮 Controller connected
+          </div>
+        ) : (
+          <div data-testid="fps-pad-badge" data-connected="0" style={{ fontSize: 11, fontWeight: 700, color: "#d8c8a8", background: "rgba(40,30,20,0.8)", padding: "5px 8px", borderRadius: 9, border: "1px solid rgba(180,150,100,0.45)" }}>
+            🎮 No controller — press a button on it
           </div>
         )}
         <div style={{ flex: 1 }} />
@@ -312,9 +321,13 @@ export function FpsHud(props: FpsHudProps) {
       {/* SHOP MODAL */}
       {props.shopOpen && (
         <div style={modalBackdrop} data-testid="fps-shop">
-          <div style={modalCard}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-              <div style={{ fontFamily: "Georgia, serif", fontSize: 20, fontWeight: 800, color: "#ffd866" }}>Cowboy John's Farm Shop · {"$"}{props.cash}</div>
+          <div style={props.shopWide ? { ...modalCard, width: "min(760px, 100%)" } : modalCard}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
+              {props.drawJohn && <ShopJohnPortrait drawJohn={props.drawJohn} />}
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontFamily: "Georgia, serif", fontSize: 20, fontWeight: 800, color: "#ffd866" }}>Cowboy John's Farm Shop · {"$"}{props.cash}</div>
+                {props.drawJohn && <div data-testid="fps-shop-john-line" style={{ fontSize: 11, fontStyle: "italic", color: "#e8d6b0", lineHeight: 1.25 }}>Behind the counter: "Step right up, farmhand — guns, towers and supplies!"</div>}
+              </div>
               <button type="button" data-testid="fps-shop-close" onClick={() => props.onSetShopOpen(false)} style={pillBtn}>Close (B)</button>
             </div>
             <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
@@ -324,13 +337,13 @@ export function FpsHud(props: FpsHudProps) {
             </div>
 
             {shopTab === "gun" && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "grid", gridTemplateColumns: props.shopWide ? "1fr 1fr" : "1fr", gap: 5 }}>
                 {GUN_UPGRADES.map((u) => {
                   const lv = props.gun[u.id];
                   const cost = gunUpgradeCost(props.gun, u.id);
                   const canBuy = cost !== null && props.cash >= cost;
                   return (
-                    <div key={u.id} style={{ background: "rgba(255,244,220,0.06)", border: "1px solid rgba(243,230,200,0.18)", borderRadius: 10, padding: 10, display: "flex", alignItems: "center", gap: 10 }}>
+                    <div key={u.id} style={{ background: "rgba(255,244,220,0.06)", border: "1px solid rgba(243,230,200,0.18)", borderRadius: 10, padding: "5px 8px", display: "flex", alignItems: "center", gap: 10 }}>
                       <div style={{ flex: 1 }}>
                         <div style={{ fontWeight: 800, fontSize: 14 }}>{u.name} <span style={{ color: "#ffd866", fontSize: 12 }}>Lv {lv}/{u.costs.length}</span></div>
                         <div style={{ fontSize: 12, color: "#cbb896", marginTop: 2 }}>{u.desc}</div>
@@ -488,5 +501,33 @@ export function FpsHud(props: FpsHudProps) {
         </div>
       )}
     </div>
+  );
+}
+
+/** Cowboy John behind the counter in the first-person shop, drawn with his existing portrait. */
+function ShopJohnPortrait({ drawJohn }: { drawJohn: (c: CanvasRenderingContext2D, w: number, h: number, t: number) => void }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const draw = (): void => {
+    const cv = ref.current;
+    if (!cv) return;
+    const c = cv.getContext("2d");
+    if (!c) return;
+    const w = cv.width, h = cv.height;
+    c.clearRect(0, 0, w, h);
+    drawJohn(c, w, h, performance.now() / 1000);
+    // wooden shop counter across the bottom, so John stands behind it
+    c.fillStyle = "#8a5a2c"; c.fillRect(0, h * 0.8, w, h * 0.2);
+    c.fillStyle = "#b07a3e"; c.fillRect(0, h * 0.8, w, h * 0.06);
+    c.fillStyle = "#5a3618"; c.fillRect(0, h * 0.86, w, 2);
+  };
+  return (
+    <canvas
+      ref={(el) => { (ref as { current: HTMLCanvasElement | null }).current = el; draw(); }}
+      data-testid="fps-shop-john"
+      width={176}
+      height={112}
+      title="Cowboy John"
+      style={{ width: 70, height: 44, flex: "0 0 auto", borderRadius: 8, border: "1px solid rgba(200,154,72,0.55)" }}
+    />
   );
 }

@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { EYE_HEIGHT, FIELD_D, FIELD_W, getEnemy3DHeight, PLANT_3D, WORLD_SCALE } from "./fpsEngine";
+import { EYE_HEIGHT, FIELD_D, FIELD_W, FPS_OFF_X, FPS_OFF_Z, FPS_PEST_SCALE, getEnemy3DHeight, PLANT_3D, simToFpsX, simToFpsZ, WORLD_SCALE } from "./fpsEngine";
 import type { FpsSimEnemy, FpsSimTower, FpsState } from "./fpsEngine";
 
 export type DrawEnemySpriteFn = (
@@ -35,6 +35,97 @@ interface EnemyVisual {
   kind: string;
 }
 
+/** Draw a damage number into a canvas texture. */
+function makeDamageTexture(text: string, crit: boolean, kill: boolean): THREE.CanvasTexture {
+  const cv = document.createElement("canvas");
+  cv.width = 256; cv.height = 128;
+  const ctx = cv.getContext("2d");
+  if (ctx) {
+    ctx.clearRect(0, 0, 256, 128);
+    ctx.font = "900 84px Georgia, serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 14;
+    ctx.strokeStyle = "rgba(20,4,2,0.95)";
+    const label = crit ? text + "!" : text;
+    ctx.strokeText(label, 128, 66);
+    ctx.fillStyle = crit ? "#ffd23a" : kill ? "#ff6a4a" : "#fff4e0";
+    ctx.fillText(label, 128, 66);
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * First-person only post-process of a pest billboard (the shared 2D drawing code is untouched):
+ * darker, desaturated, sickly tones, harsher contrast, a dark jagged outline with spikes,
+ * and glowing red eyes, so the bugs read as monsters rather than cartoons.
+ */
+function monsterizePestTexture(cv: HTMLCanvasElement, isHurt: boolean): void {
+  const ctx = cv.getContext("2d");
+  if (!ctx) return;
+  const w = cv.width, h = cv.height;
+  const src = ctx.getImageData(0, 0, w, h);
+  const s = src.data;
+  const alpha = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) alpha[i] = s[i * 4 + 3];
+  const out = ctx.createImageData(w, h);
+  const o = out.data;
+  const R = 3;
+  // Dark outline + spikes around the silhouette
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (alpha[i] > 40) continue;
+      let near = 0;
+      for (let dy = -R; dy <= R && !near; dy++) {
+        for (let dx = -R; dx <= R; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          if (alpha[yy * w + xx] > 90 && dx * dx + dy * dy <= R * R) { near = 1; break; }
+        }
+      }
+      if (!near) continue;
+      const spike = ((x * 7 + y * 13) % 11 === 0) ? 1 : 0;
+      if (spike) {
+        // extend a thin spike outward by checking a farther ring
+        let far = false;
+        for (let dy = -R - 3; dy <= R + 3 && !far; dy++) for (let dx = -R - 3; dx <= R + 3; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          if (alpha[yy * w + xx] > 90 && ((x * 3 + y) % 5 === 0)) { far = true; break; }
+        }
+        if (!far) continue;
+      }
+      o[i * 4] = 14; o[i * 4 + 1] = 8; o[i * 4 + 2] = 8; o[i * 4 + 3] = 235;
+    }
+  }
+  // Body recolor
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (alpha[i] <= 40) continue;
+      let r = s[i * 4], g = s[i * 4 + 1], b = s[i * 4 + 2];
+      const lum = 0.3 * r + 0.59 * g + 0.11 * b;
+      // desaturate
+      r = lum + (r - lum) * 0.55; g = lum + (g - lum) * 0.55; b = lum + (b - lum) * 0.55;
+      // harsher contrast and darken
+      const c = (v: number): number => Math.max(0, Math.min(255, (v - 128) * 1.35 + 128)) * 0.62;
+      r = c(r); g = c(g); b = c(b);
+      // sickly tint: push toward dark olive / bruised purple
+      r = r * 0.95 + 10; g = g * 0.9 + 8; b = b * 0.8 + 12;
+      // bright cartoon highlights (eyes / whites) become glowing red
+      const bright = lum > 205 && Math.abs(s[i * 4] - s[i * 4 + 1]) < 50 && Math.abs(s[i * 4 + 1] - s[i * 4 + 2]) < 50;
+      if (bright) { r = 235; g = 30 + lum * 0.05; b = 18; }
+      if (isHurt) { r = Math.min(255, r + 40); }
+      o[i * 4] = r; o[i * 4 + 1] = g; o[i * 4 + 2] = b; o[i * 4 + 3] = alpha[i];
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+}
+
 export class FpsWorldRenderer {
   private renderer: THREE.WebGLRenderer | null = null;
   private scene: THREE.Scene;
@@ -57,6 +148,8 @@ export class FpsWorldRenderer {
   private cropVisuals = new Map<number, THREE.Group>();
   private tracerGroup: THREE.Group;
   private shotGroup: THREE.Group;
+  private fxGroup: THREE.Group;
+  private dmgSprites: THREE.Sprite[] = [];
 
   private drawEnemySprite: DrawEnemySpriteFn;
   private webglOk = false;
@@ -67,9 +160,9 @@ export class FpsWorldRenderer {
     this.drawEnemySprite = drawEnemySprite;
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color("#8ec5eb");
-    this.scene.fog = new THREE.Fog("#b8d9c8", 38, 92);
+    this.scene.fog = new THREE.Fog("#b8d9c8", 60, 165);
 
-    this.camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.1, 130);
+    this.camera = new THREE.PerspectiveCamera(70, 16 / 9, 0.1, 240);
     this.camera.rotation.order = "YXZ";
     this.scene.add(this.camera);
 
@@ -133,6 +226,9 @@ export class FpsWorldRenderer {
     this.shotGroup = new THREE.Group();
     this.scene.add(this.shotGroup);
 
+    this.fxGroup = new THREE.Group();
+    this.scene.add(this.fxGroup);
+
     // First-person rifle viewmodel attached to camera
     const gunBuilt = this.buildGunViewmodel();
     this.gunGroup = gunBuilt.group;
@@ -182,8 +278,11 @@ export class FpsWorldRenderer {
     }
     const groundTex = new THREE.CanvasTexture(texCanvas);
     groundTex.colorSpace = THREE.SRGBColorSpace;
+    groundTex.wrapS = THREE.RepeatWrapping;
+    groundTex.wrapT = THREE.RepeatWrapping;
+    groundTex.repeat.set((FIELD_W + 44) / 74, (FIELD_D + 44) / 64);
     const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(FIELD_W + 24, FIELD_D + 24),
+      new THREE.PlaneGeometry(FIELD_W + 44, FIELD_D + 44),
       new THREE.MeshLambertMaterial({ map: groundTex }),
     );
     ground.rotation.x = -Math.PI / 2;
@@ -196,7 +295,7 @@ export class FpsWorldRenderer {
       const ang = (i / 12) * Math.PI * 2;
       const hill = new THREE.Mesh(new THREE.SphereGeometry(14 + (i % 3) * 5, 12, 8), hillMat);
       hill.scale.set(1.6, 0.35, 1.2);
-      hill.position.set(FIELD_W / 2 + Math.cos(ang) * 52, -1.5, FIELD_D / 2 + Math.sin(ang) * 46);
+      hill.position.set(FIELD_W / 2 + Math.cos(ang) * (FIELD_W / 2 + 27), -1.5, FIELD_D / 2 + Math.sin(ang) * (FIELD_D / 2 + 26));
       this.scene.add(hill);
     }
 
@@ -246,20 +345,22 @@ export class FpsWorldRenderer {
     const door = new THREE.Mesh(new THREE.BoxGeometry(2.6, 3.2, 0.15), new THREE.MeshLambertMaterial({ color: "#f0e4cc" }));
     door.position.set(0, 1.6, 3.45);
     barn.add(door);
-    barn.position.set(41.2, 0, 4.8);
+    barn.position.set(41.2 + FPS_OFF_X, 0, 4.8 + FPS_OFF_Z);
     this.scene.add(barn);
 
     // Farm Pond at POND (x: 3.9, z: 20.9)
     const bank = new THREE.Mesh(new THREE.CylinderGeometry(3.45, 3.6, 0.08, 24), new THREE.MeshLambertMaterial({ color: "#bfa06a" }));
-    bank.position.set(3.9, 0.02, 20.9);
+    bank.position.set(3.9 + FPS_OFF_X, 0.02, 20.9 + FPS_OFF_Z);
     this.scene.add(bank);
     const water = new THREE.Mesh(new THREE.CylinderGeometry(3.05, 3.05, 0.1, 24), new THREE.MeshLambertMaterial({ color: "#3b88b5" }));
-    water.position.set(3.9, 0.05, 20.9);
+    water.position.set(3.9 + FPS_OFF_X, 0.05, 20.9 + FPS_OFF_Z);
     this.scene.add(water);
 
     // Scattered golden hay bales
     const hayMat = new THREE.MeshLambertMaterial({ color: "#d8b04c" });
-    const haySpots: [number, number][] = [[31, 7], [33, 6.5], [44, 32], [18, 35], [14, 7]];
+    const haySpots: [number, number][] = ([[31, 7], [33, 6.5], [44, 32], [18, 35], [14, 7]] as [number, number][])
+      .map(([hx, hz]) => [hx + FPS_OFF_X, hz + FPS_OFF_Z] as [number, number])
+      .concat([[8, 10], [82, 12], [10, 62], [80, 62], [45, 66], [84, 36]]);
     for (const [hx, hz] of haySpots) {
       const bale = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.7, 1.25, 12), hayMat);
       bale.rotation.z = Math.PI / 2;
@@ -377,6 +478,8 @@ export class FpsWorldRenderer {
         ctx.scale(sc, sc);
         this.drawEnemySprite(ctx, kind, t, isHurt);
         ctx.restore();
+        // First-person only: turn the cartoon pest into a larger, darker, monster-like creature.
+        monsterizePestTexture(cv, isHurt);
       }
       const tex = new THREE.CanvasTexture(cv);
       tex.colorSpace = THREE.SRGBColorSpace;
@@ -489,7 +592,7 @@ export class FpsWorldRenderer {
         const group = new THREE.Group();
         const mat = new THREE.SpriteMaterial({ map: texSet.frames[0], transparent: true, alphaTest: 0.08 });
         const sprite = new THREE.Sprite(mat);
-        const sz = e.kind === "king" || e.kind === "joe" ? 2.8 : e.kind === "queen" ? 2.1 : Math.max(1.05, (e.r / WORLD_SCALE) * 2.5);
+        const sz = (e.kind === "king" || e.kind === "joe" ? 2.8 : e.kind === "queen" ? 2.1 : Math.max(1.05, (e.r / WORLD_SCALE) * 2.5)) * FPS_PEST_SCALE;
         sprite.scale.set(sz, sz, 1);
         group.add(sprite);
 
@@ -498,6 +601,7 @@ export class FpsWorldRenderer {
           new THREE.MeshBasicMaterial({ color: "#000000", transparent: true, opacity: 0.32 }),
         );
         shadow.rotation.x = -Math.PI / 2;
+        (shadow.material as THREE.MeshBasicMaterial).opacity = 0.5;
         shadow.position.y = 0.04;
         group.add(shadow);
 
@@ -512,8 +616,8 @@ export class FpsWorldRenderer {
       }
 
       const meta = inp.fps.enemyMeta.get(e.id);
-      const ex = e.x / WORLD_SCALE;
-      const ez = e.y / WORLD_SCALE;
+      const ex = simToFpsX(e.x);
+      const ez = simToFpsZ(e.y);
       const ey = getEnemy3DHeight(e, meta, inp.time);
       vis.group.position.set(ex, 0, ez);
       vis.sprite.position.y = ey;
@@ -522,9 +626,10 @@ export class FpsWorldRenderer {
       smat.map = e.hitT > 0 ? texSet.hurt : texSet.frames[(frameIdx + (e.id % SPRITE_FRAMES)) % SPRITE_FRAMES];
       smat.opacity = e.camo && inp.fps.gun.scope < 1 ? 0.38 : 1.0;
 
-      const showHp = e.hp < e.max;
-      vis.hpBg.visible = showHp;
-      vis.hpFill.visible = showHp;
+      // No health bars on creatures in first-person mode: hits show damage numbers instead.
+      const showHp = false;
+      vis.hpBg.visible = false;
+      vis.hpFill.visible = false;
       if (showHp) {
         const hpY = ey + vis.sprite.scale.y * 0.56;
         vis.hpBg.position.set(0, hpY, 0);
@@ -553,7 +658,7 @@ export class FpsWorldRenderer {
         this.scene.add(mesh);
         this.towerVisuals.set(tw.id, mesh);
       }
-      mesh.position.set(tw.x / WORLD_SCALE, 0, tw.y / WORLD_SCALE);
+      mesh.position.set(simToFpsX(tw.x), 0, simToFpsZ(tw.y));
       const tierScale = 1 + (tw.a + tw.b) * 0.04;
       mesh.scale.set(tierScale, tierScale, tierScale);
     }
@@ -569,7 +674,7 @@ export class FpsWorldRenderer {
       const ltw = inp.towers.find((t) => t.id === inp.fps.build.lookedTowerId);
       if (ltw) {
         this.lookRing.visible = true;
-        this.lookRing.position.set(ltw.x / WORLD_SCALE, 0.08, ltw.y / WORLD_SCALE);
+        this.lookRing.position.set(simToFpsX(ltw.x), 0.08, simToFpsZ(ltw.y));
       } else {
         this.lookRing.visible = false;
       }
@@ -580,7 +685,7 @@ export class FpsWorldRenderer {
     // Build preview indicator
     if (inp.fps.build.active && inp.fps.build.towerKind) {
       this.previewGroup.visible = true;
-      this.previewGroup.position.set(inp.fps.build.previewX / WORLD_SCALE, 0, inp.fps.build.previewY / WORLD_SCALE);
+      this.previewGroup.position.set(simToFpsX(inp.fps.build.previewX), 0, simToFpsZ(inp.fps.build.previewY));
       const c = inp.fps.build.valid ? "#52e068" : "#e84838";
       (this.previewRing.material as THREE.MeshBasicMaterial).color.set(c);
       (this.previewPillar.material as THREE.MeshLambertMaterial).color.set(c);
@@ -595,7 +700,7 @@ export class FpsWorldRenderer {
       let mesh = this.cropVisuals.get(cr.id);
       if (!mesh) {
         mesh = this.buildCropMesh(cr.kind);
-        mesh.position.set(cr.x / WORLD_SCALE, 0, cr.y / WORLD_SCALE);
+        mesh.position.set(simToFpsX(cr.x), 0, simToFpsZ(cr.y));
         this.scene.add(mesh);
         this.cropVisuals.set(cr.id, mesh);
       }
@@ -631,11 +736,62 @@ export class FpsWorldRenderer {
         new THREE.SphereGeometry(Math.max(0.14, sh.r / WORLD_SCALE), 6, 6),
         new THREE.MeshBasicMaterial({ color: sh.color || "#ffe080" }),
       );
-      dot.position.set(sh.x / WORLD_SCALE, 1.05, sh.y / WORLD_SCALE);
+      dot.position.set(simToFpsX(sh.x), 1.05, simToFpsZ(sh.y));
       this.shotGroup.add(dot);
     }
 
+    this.syncHitEffects(inp);
+
     this.renderer.render(this.scene, this.camera);
+  }
+
+  /** Damage numbers and little red hit particles from the player's gun. */
+  private syncHitEffects(inp: FpsRenderInput): void {
+    while (this.fxGroup.children.length > 0) {
+      const ch = this.fxGroup.children.pop() as THREE.Mesh;
+      ch.geometry?.dispose();
+      const m = ch.material as THREE.Material | undefined;
+      m?.dispose();
+    }
+    for (const q of inp.fps.particles) {
+      const k = Math.max(0, 1 - q.t / q.max);
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(q.size * (0.6 + 0.4 * k), 5, 4),
+        new THREE.MeshBasicMaterial({ color: k > 0.55 ? "#ff2a1a" : "#b3120c", transparent: true, opacity: 0.35 + 0.65 * k, depthWrite: false, depthTest: false }),
+      );
+      mesh.position.set(q.x, Math.max(0.03, q.y), q.z);
+      mesh.renderOrder = 15;
+      this.fxGroup.add(mesh);
+    }
+    const nums = inp.fps.damageNumbers;
+    while (this.dmgSprites.length < nums.length) {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ transparent: true, depthTest: false, depthWrite: false }));
+      sp.renderOrder = 20;
+      this.scene.add(sp);
+      this.dmgSprites.push(sp);
+    }
+    for (let i = 0; i < this.dmgSprites.length; i++) {
+      const sp = this.dmgSprites[i];
+      if (i >= nums.length) { sp.visible = false; continue; }
+      const d = nums[i];
+      const mat = sp.material as THREE.SpriteMaterial;
+      const key = d.text + (d.crit ? "!" : "") + (d.kill ? "k" : "");
+      if (mat.userData.key !== key || !mat.map) {
+        if (mat.map) mat.map.dispose();
+        mat.map = makeDamageTexture(d.text, d.crit, d.kill);
+        mat.userData.key = key;
+        mat.needsUpdate = true;
+      }
+      const k = d.t / d.max;
+      mat.opacity = k < 0.7 ? 1 : Math.max(0, 1 - (k - 0.7) / 0.3);
+      const distCam = Math.hypot(d.x - this.camera.position.x, d.y - this.camera.position.y, d.z - this.camera.position.z);
+      const distScale = Math.max(1, Math.min(3.2, distCam / 7));
+      const base = (d.crit ? 1.25 : 0.95) * distScale;
+      const pop = d.t < 0.12 ? 0.7 + 0.3 * (d.t / 0.12) + 0.25 * Math.sin((d.t / 0.12) * Math.PI) : 1;
+      sp.scale.set(base * 2 * pop, base * pop, 1);
+      sp.position.set(d.x + d.drift * k, d.y, d.z);
+      sp.visible = true;
+    }
   }
 
   dispose(): void {

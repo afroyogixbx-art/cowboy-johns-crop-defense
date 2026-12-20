@@ -972,6 +972,278 @@ try {
     }
   }
 
+
+  if (!ONLY_SHOTS) {
+    console.log("FPS larger map, controller menus, slower/monster pests, hit effects, shop John");
+    const padStep = async (page, buttons = {}, axes = [0, 0, 0, 0]) => {
+      await api(page, "window.__CJCD.setVirtualPad(" + JSON.stringify({ connected: true, axes, buttons }) + ")");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0, 0, 0, 0], buttons: {} })");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      await sleep(80);
+    };
+    const startFps = async (page, skipIntro = true) => {
+      await tap(page, "mode-fps");
+      await tap(page, "new-game"); await sleep(200);
+      if (skipIntro) { await tap(page, "skip-intro"); await tap(page, "skip-joe"); }
+      await sleep(150);
+    };
+    const walk = async (page, n) => {
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0, -1, 0, 0], buttons: {} })");
+      for (let i = 0; i < n; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      await api(page, "window.__CJCD.setVirtualPad(null)");
+    };
+
+    // Larger map
+    {
+      const { page, errs } = await open(844, 390);
+      await startFps(page);
+      await tap(page, "strain-sativa"); await sleep(250);
+      const f = await api(page, "window.__CJCD.getFps()");
+      check("fps map: field is 90m x 72m (was 50m x 40m, 1.8x)", f.field.w === 90 && f.field.d === 72, JSON.stringify(f.field));
+      check("fps map: player starts on the old farm spot shifted into the centred larger field", Math.abs(f.x - 57.5) < 0.01 && Math.abs(f.z - 36.4) < 0.01, JSON.stringify({ x: f.x, z: f.z }));
+      await api(page, "window.__CJCD.fpsAim(30, 50, Math.PI / 2, 0)"); // facing west (-X)
+      await walk(page, 90);
+      const fw = await api(page, "window.__CJCD.getFps()");
+      check("fps map: player can walk into the new western land (past old west fence)", fw.x < 12 && fw.x >= 2.2, "x=" + fw.x);
+      await api(page, "window.__CJCD.fpsAim(45, 40, Math.PI, 0)"); // facing south (+Z)
+      await walk(page, 90);
+      const fs = await api(page, "window.__CJCD.getFps()");
+      check("fps map: player can walk into the new southern land (past old south fence)", fs.z > 50 && fs.z <= 72 - 2.2 + 0.01, "z=" + fs.z);
+      await api(page, "window.__CJCD.cash(5000)");
+      const place = await api(page, "(() => { const C = window.__CJCD; C.fpsAim(12, 56, Math.PI * 0.75, -0.6); C.fpsSelectTower('scarecrow'); const before = C.getFps().build; const ok = C.fpsPlaceTower(); return { ok, before, towers: C.dbg().towers }; })()");
+      const outside = place.towers.some((t) => t.x < 0 || t.y > 800 || t.x > 1000 || t.y < 0);
+      check("fps map: tower can be placed on the expanded land outside the old map bounds", place.ok === true && outside, JSON.stringify(place));
+      const oldSpot = await api(page, "window.__CJCD.place('scarecrow', 500, 300)");
+      check("fps map: placement on the old farm area still works", oldSpot === "ok", String(oldSpot));
+      const tooFar = await api(page, "window.__CJCD.place('neem', -600, 300)");
+      check("fps map: placement beyond the enlarged fence is rejected", tooFar !== "ok", String(tooFar));
+      await api(page, "window.__CJCD.startWave()");
+      for (let k = 0; k < 4; k++) await api(page, "window.__CJCD.spawn('beetle', 1, 0)");
+      for (let i = 0; i < 3; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      let dbg = await api(page, "window.__CJCD.dbg()");
+      const spawned = dbg.enemies.filter((e) => e.kind === "beetle");
+      const outsideOld = spawned.filter((e) => e.x < 0 || e.y < 0 || e.y > 800 || e.x > 1000).length;
+      const d0 = spawned.map((e) => Math.hypot(958 - e.x, 408 - e.y));
+      for (let i = 0; i < 30; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      dbg = await api(page, "window.__CJCD.dbg()");
+      const later = dbg.enemies.filter((e) => e.kind === "beetle");
+      const closer = later.length > 0 && later.every((e) => Math.hypot(958 - e.x, 408 - e.y) < Math.max(...d0));
+      check("fps map: pests spawn out in the enlarged field (beyond old bounds)", spawned.length > 0 && outsideOld > 0, JSON.stringify(spawned.map((e) => [Math.round(e.x), Math.round(e.y)])));
+      check("fps map: pests approach the plant across the larger field", closer, JSON.stringify({ d0, later: later.map((e) => Math.round(Math.hypot(958 - e.x, 408 - e.y))) }));
+      if (SHOTS_FPS) { await page.screenshot({ path: SHOTS_FPS + "-largemap.png" }); console.log("  shot " + SHOTS_FPS + "-largemap.png"); }
+      check("fps map: no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+
+    // Classic TD placement bounds unchanged
+    {
+      const { page, errs } = await open(844, 390);
+      await newGame(page, "sativa");
+      await api(page, "window.__CJCD.cash(5000)");
+      const r1 = await api(page, "window.__CJCD.place('scarecrow', -100, 300)");
+      const r2 = await api(page, "window.__CJCD.place('scarecrow', 500, 900)");
+      check("td: placement outside 0..1000 x 0..800 still rejected in Classic TD", r1 !== "ok" && r2 !== "ok", JSON.stringify({ r1, r2 }));
+      check("td: bounds check no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+
+    // Controller menus
+    {
+      const { page, errs } = await open(844, 390);
+      await startFps(page);
+      check("fps pad: strain picker shows", await has(page, "strain-pick"));
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      await sleep(120);
+      const badge0 = await page.$eval('[data-testid="fps-pad-badge"]', (el) => el.getAttribute("data-connected")).catch(() => null);
+      check("fps pad: badge clearly says no controller before one is detected", badge0 === "0", String(badge0));
+      await padStep(page, { 15: 1 });
+      const focused = await page.evaluate(() => { const els = [...document.querySelectorAll('[data-testid^="strain-"]')]; const e = els.find((e) => e.style.outline.includes("rgb(255, 224, 102)")); return e ? e.getAttribute("data-testid") : null; });
+      check("fps pad: D-pad right moves highlight in strain picker", focused === "strain-indica" || focused === "strain-ruderalis", String(focused));
+      if (SHOTS_FPS) { await page.screenshot({ path: SHOTS_FPS + "-strain-pad.png" }); console.log("  shot " + SHOTS_FPS + "-strain-pad.png"); }
+      await padStep(page, { 0: 1 });
+      let g = await api(page, "window.__CJCD.get()");
+      check("fps pad: A picks the highlighted strain", g.strain !== null && "strain-" + g.strain === focused, JSON.stringify({ strain: g.strain, focused }));
+      await sleep(150);
+      const badge1 = await page.$eval('[data-testid="fps-pad-badge"]', (el) => el.getAttribute("data-connected")).catch(() => null);
+      check("fps pad: badge shows controller connected", badge1 === "1", String(badge1));
+      let f = await api(page, "window.__CJCD.getFps()");
+      const x0 = f.x, z0 = f.z, yaw0 = f.yaw;
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0.9, 0, 0.9, 0], buttons: {} })");
+      for (let i = 0; i < 12; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0, 0, 0, 0], buttons: {} })");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps pad: after picking strain with controller, sticks move and look", Math.hypot(f.x - x0, f.z - z0) > 0.5 && Math.abs(f.yaw - yaw0) > 0.05, JSON.stringify({ dx: f.x - x0, dz: f.z - z0, dyaw: f.yaw - yaw0 }));
+      await api(page, "window.__CJCD.startWave()");
+      const shots0 = (await api(page, "window.__CJCD.getFps()")).shotsFired;
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0, 0, 0, 0], buttons: { 7: 1 } })");
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0, 0, 0, 0], buttons: {} })");
+      const shots1 = (await api(page, "window.__CJCD.getFps()")).shotsFired;
+      check("fps pad: RT shoots after strain selection", shots1 > shots0, JSON.stringify({ shots0, shots1 }));
+
+      await padStep(page, { 9: 1 });
+      check("fps pad: Start opens pause menu", await has(page, "paused"));
+      await padStep(page, { 13: 1 });
+      const pf = await page.evaluate(() => { const els = [...document.querySelectorAll('[data-testid="paused"] button, [data-testid="paused"] a')]; const e = els.find((e) => e.style.outline.includes("rgb(255, 224, 102)")); return e ? e.getAttribute("data-testid") : null; });
+      check("fps pad: D-pad moves highlight in pause menu", pf !== null && pf !== "resume", String(pf));
+      await padStep(page, { 0: 1 });
+      await sleep(100);
+      check("fps pad: A activates highlighted pause item (How to Play)", await has(page, "help"), String(pf));
+      await padStep(page, { 1: 1 });
+      await sleep(100);
+      check("fps pad: B leaves How to Play", !(await has(page, "help")));
+      if (await has(page, "paused")) await padStep(page, { 9: 1 });
+      await sleep(100);
+      g = await api(page, "window.__CJCD.get()");
+      check("fps pad: Start resumes from pause", g.screen === "play" && !(await has(page, "paused")), JSON.stringify(g.screen));
+
+      await api(page, "window.__CJCD.cash(5000)");
+      await padStep(page, { 3: 1 });
+      await sleep(100);
+      check("fps pad: Y opens shop", await has(page, "fps-shop"));
+      check("fps pad: shop shows Cowboy John", await has(page, "fps-shop-john"));
+      let onBuy = null;
+      for (let k = 0; k < 10 && !onBuy; k++) {
+        const cur = await page.evaluate(() => { const els = [...document.querySelectorAll('[data-testid="fps-shop"] button')]; const e = els.find((e) => e.style.outline.includes("rgb(255, 224, 102)")); return e ? e.getAttribute("data-testid") : null; });
+        if (cur && cur.startsWith("buy-gun-")) { onBuy = cur; break; }
+        await padStep(page, { 13: 1 });
+      }
+      await padStep(page, { 0: 1 });
+      f = await api(page, "window.__CJCD.getFps()");
+      const bought = Object.values(f.gun).some((v) => v >= 1);
+      check("fps pad: D-pad + A buys a gun upgrade in the shop", !!onBuy && bought, JSON.stringify({ onBuy, gun: f.gun }));
+      await padStep(page, { 1: 1 });
+      await sleep(100);
+      check("fps pad: B closes shop", !(await has(page, "fps-shop")));
+      f = await api(page, "window.__CJCD.getFps()");
+      const xx = f.x, zz = f.z;
+      await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0.9, 0, 0, 0], buttons: {} })");
+      for (let i = 0; i < 10; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      await api(page, "window.__CJCD.setVirtualPad(null)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps pad: gameplay controls work again after closing menus", Math.hypot(f.x - xx, f.z - zz) > 0.3, JSON.stringify({ dx: f.x - xx, dz: f.z - zz }));
+      check("fps pad: menu tests no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+
+    // John intro dialog via controller + stick navigation on strain picker
+    {
+      const { page, errs } = await open(844, 390);
+      await startFps(page, false);
+      const introShown = (await has(page, "john-intro")) || (await has(page, "joe-hello"));
+      await padStep(page, { 0: 1 });
+      await sleep(100);
+      await padStep(page, { 0: 1 });
+      await sleep(100);
+      check("fps pad: A advances Cowboy John / Joe intro dialogs", introShown && !(await has(page, "john-intro")) && !(await has(page, "joe-hello")));
+      if (await has(page, "strain-pick")) {
+        await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [1, 0, 0, 0], buttons: {} })");
+        await api(page, "window.__CJCD.fpsStep(0.05)");
+        await api(page, "window.__CJCD.setVirtualPad({ connected: true, axes: [0, 0, 0, 0], buttons: {} })");
+        await api(page, "window.__CJCD.fpsStep(0.05)");
+        await sleep(80);
+        await padStep(page, { 0: 1 });
+        await sleep(100);
+      }
+      const g = await api(page, "window.__CJCD.get()");
+      check("fps pad: left stick + A picks a strain", g.strain !== null, JSON.stringify(g.strain));
+      check("fps pad: intro tests no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+
+    // Real (non-virtual) gamepad detection: standard and non-standard layouts
+    {
+      const { page, errs } = await open(844, 390);
+      await startFps(page);
+      await tap(page, "strain-sativa"); await sleep(200);
+      const mock = async (pad) => {
+        await page.evaluate((pad) => {
+          window.__mockPad = pad;
+          if (!window.__mockInstalled) {
+            window.__mockInstalled = true;
+            navigator.getGamepads = () => [null, window.__mockPad];
+          }
+        }, pad);
+      };
+      const mkPad = (mapping, axes) => ({ id: "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e)", index: 1, connected: true, mapping, axes, buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) });
+      await mock(mkPad("standard", [0, 0, 0, 0]));
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      let f = await api(page, "window.__CJCD.getFps()");
+      check("fps pad: real standard Xbox pad detected via getGamepads (slot 1)", f.padConnected === true, JSON.stringify({ c: f.padConnected, n: f.padName }));
+      await api(page, "window.__CJCD.fpsAim(45, 36, 1.0, 0)");
+      await mock(mkPad("standard", [0, 0, 1, 0]));
+      for (let i = 0; i < 6; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps pad: standard right stick (axes 2/3) turns view", f.yaw < 0.9, "yaw=" + f.yaw);
+      await mock(mkPad("", [0, 0, -1, 0, 0, -1, 0, 0]));
+      for (let i = 0; i < 4; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      await api(page, "window.__CJCD.fpsAim(45, 36, 1.0, 0)");
+      for (let i = 0; i < 6; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps pad: non-standard layout with trigger axis at rest does not spin the view", Math.abs(f.yaw - 1.0) < 1e-3, "yaw=" + f.yaw);
+      await mock(mkPad("", [0, 0, -1, 1, 0, -1, 0, 0]));
+      for (let i = 0; i < 6; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps pad: non-standard right stick on axes 3/4 turns view", f.yaw < 0.9, "yaw=" + f.yaw);
+      await mock(null);
+      await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps pad: disconnect clears detection", f.padConnected === false, JSON.stringify(f.padConnected));
+      check("fps pad: real pad tests no page errors", errs.length === 0, errs.join(" | "));
+      await page.browserContext().close();
+    }
+
+    // Slower opening, hit damage numbers, red particles
+    {
+      const { page, errs } = await open(844, 390);
+      await startFps(page);
+      await tap(page, "strain-indica"); await sleep(200);
+      const speedAt = async (wave) => api(page, "(() => { const C = window.__CJCD; C.setWave(" + wave + "); C.startWave(); C.spawn('beetle', 1); C.fpsStep(0.001); let d = C.dbg(); const e = d.enemies.find((x) => x.kind === 'beetle'); const x0 = e.x, y0 = e.y; for (let i = 0; i < 10; i++) C.fpsStep(0.05); d = C.dbg(); const e2 = d.enemies.find((x) => x.id === e.id); return e2 ? Math.hypot(e2.x - x0, e2.y - y0) : -1; })()");
+      const s1 = await speedAt(1);
+      const s8 = await speedAt(8);
+      check("fps pace: wave 1 pests move slower than wave 8 (about 60%)", s1 > 0 && s8 > 0 && s1 < s8 * 0.72 && s1 > s8 * 0.45, JSON.stringify({ s1, s8 }));
+
+      await api(page, "window.__CJCD.setWave(3)");
+      await api(page, "window.__CJCD.startWave()");
+      await api(page, "window.__CJCD.spawn('beetle', 1)");
+      await api(page, "window.__CJCD.fpsStep(0.02)");
+      let dbg = await api(page, "window.__CJCD.dbg()");
+      const beetle = dbg.enemies.find((e) => e.kind === "beetle");
+      await api(page, "window.__CJCD.fpsAimAtEnemy(" + beetle.id + ")");
+      const shot = await api(page, "window.__CJCD.fpsShoot()");
+      let f = await api(page, "window.__CJCD.getFps()");
+      check("fps hit: shooting a pest shows a damage number for that hit", shot.hits >= 1 && f.damageNumbers.length >= 1 && Number(f.damageNumbers[0].text) > 0, JSON.stringify({ shot, dn: f.damageNumbers }));
+      check("fps hit: shooting a pest bursts little red particles", f.particles >= 5, String(f.particles));
+      await api(page, "window.__CJCD.fpsStep(0.001)");
+      if (SHOTS_FPS) {
+        await sleep(30);
+        await page.screenshot({ path: SHOTS_FPS + "-hit.png" });
+        console.log("  shot " + SHOTS_FPS + "-hit.png");
+      }
+      for (let i = 0; i < 30; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+      f = await api(page, "window.__CJCD.getFps()");
+      check("fps hit: damage numbers and particles fade away", f.damageNumbers.length === 0 && f.particles === 0, JSON.stringify({ d: f.damageNumbers.length, p: f.particles }));
+      check("fps hit: no page errors", errs.length === 0, errs.join(" | "));
+      if (SHOTS_FPS) {
+        await api(page, "window.__CJCD.spawn('beetle', 2)");
+        await api(page, "window.__CJCD.spawn('mite', 3)");
+        await api(page, "window.__CJCD.spawn('king', 1)");
+        for (let i = 0; i < 40; i++) await api(page, "window.__CJCD.fpsStep(0.05)");
+        dbg = await api(page, "window.__CJCD.dbg()");
+        const tgt = dbg.enemies.find((e) => e.kind === "king") || dbg.enemies[0];
+        if (tgt) await api(page, "window.__CJCD.fpsAimAtEnemy(" + tgt.id + ")");
+        await sleep(120);
+        await page.screenshot({ path: SHOTS_FPS + "-monsters.png" });
+        console.log("  shot " + SHOTS_FPS + "-monsters.png");
+        await tap(page, "fps-shop-btn"); await sleep(400);
+        await page.screenshot({ path: SHOTS_FPS + "-shop-john.png" });
+        console.log("  shot " + SHOTS_FPS + "-shop-john.png");
+      }
+      await page.browserContext().close();
+    }
+  }
+
   if (SHOTS) {
     console.log("shots");
     await midwaveShot(390, 844, "portrait");

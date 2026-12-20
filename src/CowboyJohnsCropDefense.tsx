@@ -4,7 +4,7 @@ import { DEFAULT_FPS_LOOK, FPS_STRAIN_PERKS, GUN_UPGRADES, normalizeGunState, no
 import type { FpsGunState, FpsLookSettings, GameMode, GunUpgradeId } from "./fps/fpsTypes";
 import { FpsGamepadPoller } from "./fps/fpsGamepad";
 import type { VirtualGamepadOverride } from "./fps/fpsGamepad";
-import { createFpsState, ensureFpsEnemyMeta, fireFpsGun, getCombinedStrainPerks, gunUpgradeCost, stepPlayerMovementAndLook, updateFpsAimTargets } from "./fps/fpsEngine";
+import { createFpsState, ensureFpsEnemyMeta, FIELD_D as FPS_FIELD_D, FIELD_W as FPS_FIELD_W, fireFpsGun, FPS_OFF_X, FPS_OFF_Z, FPS_SIM_BOUNDS, getCombinedStrainPerks, gunUpgradeCost, simToFpsX, simToFpsZ, stepPlayerMovementAndLook, updateFpsAimTargets } from "./fps/fpsEngine";
 import type { FpsSimEnemy, FpsState } from "./fps/fpsEngine";
 import { FpsWorldRenderer } from "./fps/fpsRenderer";
 import { FpsHud } from "./fps/fpsHud";
@@ -409,11 +409,15 @@ function blockedLand(x: number, y: number): boolean {
 }
 
 function canPlaceAt(s: Sim, kind: TowerId, x: number, y: number, ignoreId?: number): boolean {
-  if (x < 0 || y < 0 || x > WW || y > WH) return false;
+  if (s.fpsMode) {
+    // The enlarged first-person field extends past the classic 0..WW x 0..WH map.
+    if (x < FPS_SIM_BOUNDS.minX || y < FPS_SIM_BOUNDS.minY || x > FPS_SIM_BOUNDS.maxX || y > FPS_SIM_BOUNDS.maxY) return false;
+  } else if (x < 0 || y < 0 || x > WW || y > WH) return false;
   const def = TDEF[kind];
   const np = nearPath(x, y);
   if (s.fpsMode) {
-    if (blockedLand(x, y)) return false;
+    if (inBarn(x, y)) return false;
+    if (dist(x, y, POND.x, POND.y) < POND.r - 4) return false;
     if (dist(x, y, PLANT.x, PLANT.y) < 58) return false;
   } else if (def.onPath) {
     if (np.d > PATH_W * 0.42) return false;
@@ -759,6 +763,13 @@ function earlyEase(wave: number): number {
 }
 const EASE_START = 0.81, EASE_END = 19;
 /** Early-game relief: non-boss pest speed ×0.92 on wave 1, easing to ×1.0 by wave 16. */
+/** First-person opening pace: 60% speed on wave 1, easing linearly to 100% by wave 8. */
+function fpsOpeningSpeed(wave: number): number {
+  const w = Math.max(1, wave);
+  if (w >= 8) return 1;
+  return 0.6 + 0.4 * (w - 1) / 7;
+}
+
 function earlySpeed(wave: number): number {
   if (wave >= SPD_END) return 1;
   return SPD_START + (1 - SPD_START) * (Math.max(1, wave) - 1) / (SPD_END - 1);
@@ -4336,7 +4347,9 @@ function updateShots(s: Sim, dt: number): void {
       continue;
     }
     sh.x += sh.vx * dt; sh.y += sh.vy * dt;
-    if (sh.x < -40 || sh.y < -40 || sh.x > WW + 40 || sh.y > WH + 40 || sh.life <= 0) continue;
+    if (s.fpsMode) {
+      if (sh.x < FPS_SIM_BOUNDS.minX - 40 || sh.y < FPS_SIM_BOUNDS.minY - 40 || sh.x > FPS_SIM_BOUNDS.maxX + 40 || sh.y > FPS_SIM_BOUNDS.maxY + 40 || sh.life <= 0) continue;
+    } else if (sh.x < -40 || sh.y < -40 || sh.x > WW + 40 || sh.y > WH + 40 || sh.life <= 0) continue;
     let hit: Enemy | null = null;
     for (const e of s.enemies) {
       if (e.hp <= 0) continue;
@@ -4482,6 +4495,8 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
   if (s.dustT > 0) spd *= e.boss ? DUST_BOSS_MUL : DUST_MUL;
   if (e.stun > 0) spd = 0;
   if (s.fpsMode) {
+    // Opening waves are slower in first-person; speed ramps back to normal by wave 8.
+    spd *= fpsOpeningSpeed(s.wave);
     const meta = ensureFpsEnemyMeta(s.fps, e, PLANT.x, PLANT.y);
     const dx = PLANT.x - e.x, dy = PLANT.y - e.y;
     const rem = Math.hypot(dx, dy);
@@ -4489,8 +4504,8 @@ function updateEnemy(s: Sim, e: Enemy, dt: number): void {
     const stepD = Math.min(rem, spd * dt);
     const nx = dx / rem, ny = dy / rem;
     const weave = Math.sin(s.time * (e.flying ? 2.6 : 1.5) + meta.weavePhase) * (e.flying ? 0.24 : 0.08);
-    e.x = clamp(e.x + (nx - ny * weave) * stepD, 16, WW - 12);
-    e.y = clamp(e.y + (ny + nx * weave) * stepD, 16, WH - 16);
+    e.x = clamp(e.x + (nx - ny * weave) * stepD, FPS_SIM_BOUNDS.minX + 6, FPS_SIM_BOUNDS.maxX - 6);
+    e.y = clamp(e.y + (ny + nx * weave) * stepD, FPS_SIM_BOUNDS.minY + 6, FPS_SIM_BOUNDS.maxY - 6);
     e.ang = Math.atan2(dy, dx);
     e.dist = clamp((1 - rem / Math.max(80, meta.totalD)) * PLEN, 0, PLEN - 8);
   } else {
@@ -5293,6 +5308,61 @@ function tryCloseShell(): void {
   }
 }
 
+/* ---------- first-person controller menu navigation ---------- */
+/** Menus / modals the Xbox controller can drive in first-person mode, highest priority first. */
+const FPS_MENU_IDS = [
+  "exit-screen", "exit-ask", "save-sheet", "restart-confirm", "help",
+  "john-intro", "joe-hello", "joe-reveal",
+  "strain-pick", "bless-card", "mut-card",
+  "fps-shop", "fps-look-modal", "fps-tower-modal",
+  "paused", "victory", "defeat",
+];
+interface FpsNavState { menu: string | null; idx: number; dir: number; repeatT: number; el: HTMLElement | null }
+function fpsOpenMenu(): { id: string; root: HTMLElement } | null {
+  if (typeof document === "undefined") return null;
+  for (const id of FPS_MENU_IDS) {
+    const el = document.querySelector('[data-testid="' + id + '"]') as HTMLElement | null;
+    if (el) return { id, root: el };
+  }
+  return null;
+}
+function fpsMenuItems(root: HTMLElement): HTMLElement[] {
+  const all = Array.from(root.querySelectorAll<HTMLElement>('button, a[href], input[type="range"], input[type="checkbox"]'));
+  return all.filter((el) => {
+    if ((el as HTMLButtonElement).disabled) return false;
+    if (el.getAttribute("aria-hidden") === "true") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  });
+}
+function fpsMarkFocus(nav: FpsNavState, items: HTMLElement[]): void {
+  if (nav.el && !items.includes(nav.el)) { nav.el.style.outline = ""; nav.el.style.outlineOffset = ""; nav.el.style.boxShadow = ""; nav.el = null; }
+  for (const it of items) if (it !== items[nav.idx] && it.style.outline) { it.style.outline = ""; it.style.outlineOffset = ""; it.style.boxShadow = ""; }
+  const el = items[nav.idx];
+  if (!el) return;
+  el.style.outline = "3px solid #ffe066";
+  el.style.outlineOffset = "2px";
+  el.style.boxShadow = "0 0 0 6px rgba(255,224,102,0.35)";
+  nav.el = el;
+  try { el.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch { /* ignore */ }
+}
+function fpsClearFocus(nav: FpsNavState): void {
+  if (nav.el) { nav.el.style.outline = ""; nav.el.style.outlineOffset = ""; nav.el.style.boxShadow = ""; }
+  nav.el = null; nav.menu = null; nav.idx = 0; nav.dir = 0; nav.repeatT = 0;
+}
+function fpsAdjustControl(el: HTMLElement, delta: number): boolean {
+  const inp = el as HTMLInputElement;
+  if (inp.tagName !== "INPUT" || inp.type !== "range") return false;
+  const step = parseFloat(inp.step || "1") || 1;
+  const min = parseFloat(inp.min || "0"), max = parseFloat(inp.max || "100");
+  const next = Math.min(max, Math.max(min, (parseFloat(inp.value) || 0) + delta * step));
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  if (setter) setter.call(inp, String(Math.round(next * 1000) / 1000)); else inp.value = String(next);
+  inp.dispatchEvent(new Event("input", { bubbles: true }));
+  inp.dispatchEvent(new Event("change", { bubbles: true }));
+  return true;
+}
+
 export default function CowboyJohnsCropDefense() {
   const theme = useGrokTheme();
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -5349,6 +5419,7 @@ export default function CowboyJohnsCropDefense() {
   const [fpsInspectId, setFpsInspectId] = useState<number | null>(null);
   const [, setFpsTick] = useState(0);
   const fpsModalRef = useRef({ shop: false, look: false, inspect: null as number | null });
+  const fpsNavRef = useRef<FpsNavState>({ menu: null, idx: 0, dir: 0, repeatT: 0, el: null });
   fpsModalRef.current = { shop: fpsShopOpen, look: fpsLookOpen, inspect: fpsInspectId };
 
   const setModePref = useCallback((m: GameMode): void => {
@@ -5445,11 +5516,111 @@ export default function CowboyJohnsCropDefense() {
     return true;
   }, [bump, toast]);
 
+  /**
+   * Drive an open first-person menu with the controller: D-pad / left stick move the highlight,
+   * A activates, B goes back / closes. Returns true when a menu consumed the input.
+   */
+  const stepFpsMenuNav = (s: Sim, pad: ReturnType<FpsGamepadPoller["poll"]>, dt: number): boolean => {
+    const nav = fpsNavRef.current;
+    const found = fpsOpenMenu();
+    if (!found) {
+      if (nav.menu !== null || nav.el) fpsClearFocus(nav);
+      return false;
+    }
+    const items = fpsMenuItems(found.root);
+    if (nav.menu !== found.id) {
+      fpsClearFocus(nav);
+      nav.menu = found.id;
+      nav.idx = 0;
+      // Pause menu: start on Resume. Otherwise first item.
+      if (found.id === "paused") {
+        const i = items.findIndex((el) => el.getAttribute("data-testid") === "resume");
+        if (i >= 0) nav.idx = i;
+      }
+    }
+    if (items.length === 0) return true;
+    if (nav.idx >= items.length) nav.idx = items.length - 1;
+    if (nav.idx < 0) nav.idx = 0;
+
+    // Direction: D-pad edges, or left stick with hold-to-repeat.
+    let step = 0;
+    let horiz = 0;
+    if (pad.justDDown || pad.justDRight) { step = 1; horiz = pad.justDRight ? 1 : 0; }
+    else if (pad.justDUp || pad.justDLeft) { step = -1; horiz = pad.justDLeft ? -1 : 0; }
+    const stick = Math.abs(pad.moveX) > Math.abs(pad.moveY) ? pad.moveX : pad.moveY;
+    const stickDir = stick > 0.55 ? 1 : stick < -0.55 ? -1 : 0;
+    const stickHoriz = Math.abs(pad.moveX) > Math.abs(pad.moveY) && stickDir !== 0 ? stickDir : 0;
+    if (step === 0 && stickDir !== 0) {
+      if (nav.dir !== stickDir) { step = stickDir; horiz = stickHoriz; nav.repeatT = 0.42; }
+      else {
+        nav.repeatT -= dt;
+        if (nav.repeatT <= 0) { step = stickDir; horiz = stickHoriz; nav.repeatT = 0.16; }
+      }
+    }
+    if (stickDir === 0) nav.dir = 0; else nav.dir = stickDir;
+    if (pad.justDDown || pad.justDRight || pad.justDUp || pad.justDLeft) { nav.repeatT = 0.42; }
+
+    const cur = items[nav.idx];
+    if (step !== 0 && horiz !== 0 && cur && fpsAdjustControl(cur, horiz)) {
+      // Slider adjusted with left/right.
+    } else if (step !== 0) {
+      nav.idx = (nav.idx + step + items.length) % items.length;
+    }
+
+    if (pad.justA) {
+      const el = items[nav.idx];
+      if (el) {
+        if ((el as HTMLInputElement).type === "range") { /* sliders use left/right */ }
+        else el.click();
+      }
+      fpsClearFocusKeepMenu(nav);
+      bump();
+      return true;
+    }
+    if (pad.justB || pad.justStart) {
+      const byTest = (t: string): HTMLElement | undefined => items.find((el) => el.getAttribute("data-testid") === t);
+      let handled = false;
+      if (found.id === "fps-shop") { setFpsShopOpen(false); handled = true; }
+      else if (found.id === "fps-look-modal") { setFpsLookOpen(false); handled = true; }
+      else if (found.id === "fps-tower-modal") { setFpsInspectId(null); handled = true; }
+      else if (found.id === "paused" && pad.justStart) { s.screen = "play"; handled = true; }
+      else if (found.id === "paused") { s.screen = "play"; handled = true; }
+      else {
+        const back = byTest("resume") ?? byTest("stay") ?? items.find((el) => /^\s*(back|close|done|cancel)/i.test(el.textContent || ""));
+        if (back && found.id !== "strain-pick" && found.id !== "bless-card" && found.id !== "mut-card") { back.click(); handled = true; }
+      }
+      if (handled) { fpsClearFocus(nav); bump(); }
+      else fpsMarkFocus(nav, items);
+      return true;
+    }
+    fpsMarkFocus(nav, items);
+    return true;
+  };
+  const fpsClearFocusKeepMenu = (nav: FpsNavState): void => {
+    if (nav.el) { nav.el.style.outline = ""; nav.el.style.outlineOffset = ""; nav.el.style.boxShadow = ""; }
+    nav.el = null;
+  };
+
   const stepFpsFrame = useCallback((s: Sim, dt: number): void => {
     const inp = fpsInputRef.current;
     const pad = fpsPadRef.current.poll(SETTINGS.look.deadzone);
     s.fps.padConnected = pad.connected;
     s.fps.padName = pad.name;
+
+    // Menus & modals (strain picker, John's dialogs, blessings, mutation, shop, look, pause, ...)
+    if (s.cut && s.screen === "play" && (pad.justA || pad.justB || pad.justStart)) {
+      skipCutscene(s); bump();
+      inp.mouseDx = 0; inp.mouseDy = 0;
+      return;
+    }
+    const menuOpen = s.screen !== "play" || !!s.john?.modal || !s.strain || !!s.blessOffer || !!s.mutOffer || !!s.cut
+      || fpsModalRef.current.shop || fpsModalRef.current.look || fpsModalRef.current.inspect !== null
+      || hudRef.current.exitAsk || hudRef.current.saveOpen || hudRef.current.confirmRestart || hudRef.current.showingHelp || hudRef.current.exitScreen;
+    if (menuOpen && stepFpsMenuNav(s, pad, dt)) {
+      inp.mouseDx = 0; inp.mouseDy = 0;
+      return;
+    }
+    if (s.screen !== "play") { inp.mouseDx = 0; inp.mouseDy = 0; return; }
 
     if (pad.justStart) {
       if (fpsModalRef.current.shop || fpsModalRef.current.look || fpsModalRef.current.inspect !== null) {
@@ -5580,6 +5751,9 @@ export default function CowboyJohnsCropDefense() {
         if (s.screen === "play") {
           step(s, dt);
           if (s.fpsMode) stepFpsFrame(s, dt);
+        } else if (s.fpsMode) {
+          // Paused / victory / defeat: keep reading the controller so it can drive those menus.
+          stepFpsFrame(s, dt);
         }
         if (s.fpsMode) {
           const fcv = fpsCanvasRef.current;
@@ -6053,7 +6227,13 @@ export default function CowboyJohnsCropDefense() {
           perks,
           build: { ...s.fps.build },
           padConnected: s.fps.padConnected,
+          padName: s.fps.padName,
           webglOk: fpsRendererRef.current?.isWebglOk() ?? false,
+          field: { w: FPS_FIELD_W, d: FPS_FIELD_D, offX: FPS_OFF_X, offZ: FPS_OFF_Z, simBounds: { ...FPS_SIM_BOUNDS } },
+          damageNumbers: s.fps.damageNumbers.map((d) => ({ text: d.text, crit: d.crit, kill: d.kill })),
+          particles: s.fps.particles.length,
+          screen: s.screen,
+          wave: s.wave,
         };
       },
       fpsAim: (x: number, z: number, yaw: number, pitch: number) => {
@@ -6067,7 +6247,7 @@ export default function CowboyJohnsCropDefense() {
         const e = s.enemies.find((o) => o.id === enemyId && o.hp > 0);
         if (!e) return false;
         const meta = ensureFpsEnemyMeta(s.fps, e as unknown as FpsSimEnemy, PLANT.x, PLANT.y);
-        const ex = e.x / 20, ez = e.y / 20;
+        const ex = simToFpsX(e.x), ez = simToFpsZ(e.y);
         const ey = e.flying ? (meta.flyY + Math.sin(s.time * 3.1 + meta.weavePhase) * 0.32) : (e.kind === "king" ? 2.4 : e.kind === "joe" ? 1.15 : Math.max(0.42, (e.r / 20) * 0.9 + 0.12));
         const dx = ex - s.fps.player.x;
         const dy = ey - 1.65;
@@ -6756,6 +6936,9 @@ export default function CowboyJohnsCropDefense() {
                 hitCrit={s.fps.player.hitCrit}
                 aiming={s.fps.player.aiming}
                 padConnected={s.fps.padConnected}
+                padName={s.fps.padName}
+                shopWide={vp.w >= 640 && vp.w > vp.h}
+                drawJohn={(c, w, h, t) => drawJohnPortrait(c, w, h, t)}
                 hintText={s.fps.hintT > 0 ? s.fps.hintText : ""}
                 buildActive={s.fps.build.active}
                 buildKind={s.fps.build.towerKind}
