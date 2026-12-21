@@ -22,6 +22,8 @@ import type {
   GunUpgradeId,
 } from "./fpsTypes";
 import { computeLookTargetVel, smoothLookVelocity } from "./fpsGamepad";
+import { FPS_LAB, FPS_MINE, FPS_RESTORATION_DEFS, normalizeWorldLife } from "./fpsWorldLife";
+import type { FpsWorldLifePersist, FpsWorldLifeState } from "./fpsWorldLife";
 import type { GamepadInputState } from "./fpsGamepad";
 
 export const WORLD_SCALE = 20; // 20 sim px = 1 meter
@@ -372,9 +374,10 @@ export interface FpsState {
   padName: string;
   hintText: string;
   hintT: number;
+  worldLife: FpsWorldLifeState;
 }
 
-export function createFpsState(gun?: Partial<FpsGunState>): FpsState {
+export function createFpsState(gun?: Partial<FpsGunState>, worldLife?: Partial<FpsWorldLifePersist> | null): FpsState {
   const g = normalizeGunState(gun);
   const maxHp = 100 + g.blessingBonusHp;
   return {
@@ -454,6 +457,7 @@ export function createFpsState(gun?: Partial<FpsGunState>): FpsState {
     padName: "",
     hintText: "",
     hintT: 0,
+    worldLife: normalizeWorldLife(worldLife),
   };
 }
 
@@ -679,9 +683,35 @@ export function resolvePlayerCollision(
     }
   }
 
-  // Outer ranch fence
+  // The Lab walk-in building walls (wide open west entrance)
+  {
+    const lx0 = FPS_LAB.cx - FPS_LAB.w * 0.5;
+    const lx1 = FPS_LAB.cx + FPS_LAB.w * 0.5;
+    const lz0 = FPS_LAB.cz - FPS_LAB.d * 0.5;
+    const lz1 = FPS_LAB.cz + FPS_LAB.d * 0.5;
+    const wt = FPS_LAB.wallT;
+    pushCircleOutAabb({ minX: lx1 - wt, maxX: lx1, minZ: lz0, maxZ: lz1, h: 4.2 });
+    pushCircleOutAabb({ minX: lx0, maxX: lx1, minZ: lz0, maxZ: lz0 + wt, h: 4.2 });
+    pushCircleOutAabb({ minX: lx0, maxX: lx1, minZ: lz1 - wt, maxZ: lz1, h: 4.2 });
+    const doorHalf = FPS_LAB.entranceW * 0.5;
+    pushCircleOutAabb({ minX: lx0, maxX: lx0 + wt, minZ: lz0, maxZ: FPS_LAB.cz - doorHalf, h: 4.2 });
+    pushCircleOutAabb({ minX: lx0, maxX: lx0 + wt, minZ: FPS_LAB.cz + doorHalf, maxZ: lz1, h: 4.2 });
+  }
+
+  // Farm restoration structures (solid base)
+  for (const r of FPS_RESTORATION_DEFS) {
+    if (r.id !== "bridge") pushCircleOutCyl(r.x, r.z, r.r * 0.65, 2.5, false);
+  }
+
+  // Outer ranch fence — with an open northern Mine corridor at x in [81.2, 98.8], z down to -22.2
   p.x = clampNum(p.x, 1.5, FIELD_W - 1.5);
-  p.z = clampNum(p.z, 1.5, FIELD_D - 1.5);
+  const inMineCorridor = p.x >= FPS_MINE.minX + 0.7 && p.x <= FPS_MINE.maxX - 0.7;
+  if (inMineCorridor && p.z < 4.5) {
+    p.x = clampNum(p.x, FPS_MINE.minX + 0.9, FPS_MINE.maxX - 0.9);
+    p.z = clampNum(p.z, FPS_MINE.minZ + 0.9, FIELD_D - 1.5);
+  } else {
+    p.z = clampNum(p.z, 1.5, FIELD_D - 1.5);
+  }
 
   return supportY;
 }
@@ -794,7 +824,7 @@ export function stepPlayerMovementAndLook(
   const mLen = Math.hypot(mx, my);
   if (mLen > 1) { mx /= mLen; my /= mLen; }
 
-  const speedBoost = p.speedT > 0 ? 1.45 : 1.0;
+  const speedBoost = (p.speedT > 0 ? 1.45 : 1.0) * (fps.worldLife.restored.bridge ? 1.18 : 1.0);
   const baseSpeed = 8.4 * perks.moveMul * speedBoost * (p.aiming ? 0.65 : 1.0);
   const sinY = Math.sin(p.yaw);
   const cosY = Math.cos(p.yaw);
@@ -1219,6 +1249,44 @@ export function fireFpsGun(
     const tracerCol = p.dmgBoostT > 0 ? "#ff5238" : p.overdriveT > 0 ? "#ff9840" : fps.gun.sap > 0 ? "#b8f060" : "#ffe48a";
     fps.tracers.push({ x0: mx0, y0: my0, z0: mz0, x1: hitPos.x, y1: hitPos.y, z1: hitPos.z, color: tracerCol, t: 0, max: 0.11 });
 
+    // Also allow shooting Cave Monsters guarding the mine!
+    let hitCaveMonster: (typeof fps.worldLife.caveMonsters)[number] | null = null;
+    if (!hitEnemy) {
+      for (const cm of fps.worldLife.caveMonsters) {
+        if (cm.hp <= 0) continue;
+        const dx = cm.x - p.x, dy = 0.85 - eyeY, dz = cm.z - p.z;
+        const proj = dx * dir.x + dy * dir.y + dz * dir.z;
+        if (proj < 0.4 || proj > bestT) continue;
+        const perpSq = dx * dx + dy * dy + dz * dz - proj * proj;
+        const hr = cm.r + 0.3;
+        if (perpSq <= hr * hr) {
+          bestT = proj;
+          hitCaveMonster = cm;
+        }
+      }
+    }
+
+    if (hitCaveMonster) {
+      totalHits += 1;
+      const dmg = Math.max(4, Math.round(perPelletDmg));
+      hitCaveMonster.hp = Math.max(0, hitCaveMonster.hp - dmg);
+      hitCaveMonster.hitT = 0.16;
+      const killed = hitCaveMonster.hp <= 0;
+      if (killed) {
+        totalKills += 1;
+        hitCaveMonster.respawnT = 75;
+        if (hitCaveMonster.kind === "crystal_brute") {
+          fps.worldLife.preciousOres += 2;
+          fps.worldLife.minerals += 2;
+          cb.onHint("Defeated Crystal Brute! +2 Precious Ores & +2 Minerals!");
+        } else {
+          fps.worldLife.minerals += 2;
+          cb.onHint("Defeated Cave Crawler! +2 Minerals!");
+        }
+      }
+      addFpsHitEffect(fps, hitCaveMonster.x, 1.0, hitCaveMonster.z, dmg, false, killed);
+    }
+
     if (hitEnemy) {
       if (hitEnemy.camo && fps.gun.scope < 1 && !cb.isCamoDetected(hitEnemy)) {
         cb.onHint("Hidden Mildew! Upgrade UV Spotter Sight or place a UV Lamp.");
@@ -1348,6 +1416,45 @@ export function performFpsMelee(
       if (e.flying) p.flyerKillsByGun += 1;
       else p.groundKillsByGun += 1;
       cb.onEnemyKilled?.(e);
+    }
+  }
+
+  // Melee also hits Cave Monsters inside the mine
+  for (const cm of fps.worldLife.caveMonsters) {
+    if (cm.hp <= 0) continue;
+    const dx = cm.x - p.x, dz = cm.z - p.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 3.2 + cm.r) continue;
+    const dot = (dx * fwd.x + dz * fwd.z) / Math.max(0.01, d);
+    if (dot < 0.25 && d > 1.4) continue;
+    const dmg = Math.round(meleeDmg);
+    cm.hp = Math.max(0, cm.hp - dmg);
+    cm.hitT = 0.18;
+    hits += 1;
+    const killed = cm.hp <= 0;
+    if (killed) {
+      kills += 1;
+      cm.respawnT = 75;
+      fps.worldLife.minerals += 2;
+      if (cm.kind === "crystal_brute") fps.worldLife.preciousOres += 2;
+      fps.hintText = "Smashed " + cm.name + "! Looted mine minerals!";
+      fps.hintT = 2.4;
+    }
+    addFpsHitEffect(fps, cm.x, 1.0, cm.z, dmg, true, killed);
+  }
+  // Melee bash can also chip mineable ore nodes right in front of you!
+  for (const o of fps.worldLife.ores) {
+    if (o.hp <= 0) continue;
+    if (Math.hypot(o.x - p.x, o.z - p.z) <= 3.0) {
+      o.hp -= 1;
+      hits += 1;
+      if (o.hp <= 0) {
+        o.respawnT = 90;
+        if (o.kind === "mineral") { fps.worldLife.minerals += 3; fps.hintText = "Mined " + o.oreName + "! +3 Minerals"; }
+        else { fps.worldLife.preciousOres += 2; fps.hintText = "Mined " + o.oreName + "! +2 Precious Ores"; }
+        fps.hintT = 2.4;
+      }
+      break;
     }
   }
 

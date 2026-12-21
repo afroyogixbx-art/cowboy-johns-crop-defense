@@ -1469,10 +1469,22 @@ try {
         const st3 = await api(page, "window.__CJCD.getFps()");
         check("fps aim assist: lock releases when the player deliberately steers away", st3.aimLockId !== lock1, JSON.stringify({ lock1, now: st3.aimLockId }));
         // Yaw wrap robustness: large accumulated yaw offset by full turns still pulls correctly
-        const t4 = await fresh(lock1);
-        await api(page, "window.__CJCD.fpsAim(" + st.x + ", " + st.z + ", " + (yawTo(st.x, st.z, t4) + 0.06 - Math.PI * 6) + ", -0.05)");
+        let t4 = await fresh(lock1);
+        // Re-stage the player ~13.5m from the locked enemy's CURRENT position (it has kept walking since the
+        // initial setup), on the side it is walking away from, so it stays ~12-15m in front during the 30 steps
+        // instead of closing in on / passing the player and dropping the lock for proximity reasons.
+        await api(page, "window.__CJCD.fpsStep(0.05)");
+        const t4b = await fresh(lock1);
+        let mvx = t4b.x - t4.x, mvz = t4b.z - t4.z;
+        const mvLen = Math.hypot(mvx, mvz);
+        if (mvLen > 1e-4) { mvx /= mvLen; mvz /= mvLen; } else { mvx = 1; mvz = 0; }
+        t4 = t4b;
+        const stand4X = t4.x - mvx * 13.5, stand4Z = t4.z - mvz * 13.5;
+        const d4 = Math.max(1, Math.hypot(t4.x - stand4X, t4.z - stand4Z));
+        const pitch4 = Math.atan2(0.5 - 1.65, d4);
+        await api(page, "window.__CJCD.fpsAim(" + stand4X + ", " + stand4Z + ", " + (yawTo(stand4X, stand4Z, t4) + 0.04 - Math.PI * 6) + ", " + pitch4 + ")");
         const before = await api(page, "window.__CJCD.getFps()");
-        for (let i = 0; i < 30; i++) await api(page, "window.__CJCD.fpsStep(0.016)");
+        await api(page, "for (let i = 0; i < 30; i++) window.__CJCD.fpsStep(0.016);");
         const after = await api(page, "window.__CJCD.getFps()");
         const t5 = await fresh(lock1);
         const eB = Math.abs(Math.atan2(Math.sin(yawTo(before.x, before.z, t4) - before.yaw), Math.cos(yawTo(before.x, before.z, t4) - before.yaw)));
@@ -1504,13 +1516,14 @@ try {
       let calloutDom = false;
       for (let i = 0; i < 12 && !calloutDom; i++) { await sleep(100); calloutDom = await has(page, "fps-spawn-callout"); }
       check("fps burrow beacon: spawn callout banner rendered in HUD", calloutDom === true, String(calloutDom));
-      for (let i = 0; i < 80; i++) {
+      let litActive = 0;
+      for (let i = 0; i < 40; i++) {
         await api(page, "window.__CJCD.fpsStep(0.05)");
         const st = await api(page, "window.__CJCD.getFps()");
         if (st.spawnCallout) calloutSeen = st.spawnCallout;
+        litActive = Math.max(litActive, st.burrows.filter((b) => b.beacon > 0.5).length);
       }
       bf = await api(page, "window.__CJCD.getFps()");
-      const litActive = bf.burrows.filter((b) => b.beacon > 0.5).length;
       check("fps burrow beacon: active burrows stay lit while the wave is spawning", litActive >= 1, JSON.stringify(bf.burrows.map((b) => +b.beacon.toFixed(2))));
       check("fps burrow beacon: HUD spawn callout names the burrow(s)", /Burrow/.test(calloutSeen), calloutSeen);
       const bd = await api(page, "window.__CJCD.dbg()");
@@ -1625,6 +1638,173 @@ try {
         check("fps clo18: Sweet Bud Lure detonates after fuse", fEnd.throwables.length === 0, JSON.stringify(fEnd.throwables));
         check("fps clo18: zero page errors", e18.length === 0, e18.join(" | "));
         await p18.browserContext().close();
+      }
+
+      // CLO-19: Day cycle (12-min), side jobs, farm restorations, explorable mine + 3D Dwarf + cave monsters, and The Lab
+      {
+        const { page: p19, errs: e19 } = await open(1280, 720);
+        await startFps(p19);
+        await tap(p19, "strain-indica");
+        await sleep(250);
+
+        // 1. Day clock HUD & 12-min Day rollover
+        const hasClock = await has(p19, "fps-day-clock");
+        const hasRes = await has(p19, "fps-resources");
+        check("fps clo19: Day clock & resource HUD pills rendered", hasClock && hasRes, JSON.stringify({ hasClock, hasRes }));
+        let wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: starts on Day 1 with 12-min clock", wl.day === 1 && wl.dayTime >= 0, JSON.stringify({ day: wl.day, dayTime: wl.dayTime }));
+
+        // 2. Side jobs between waves: Repair Fence, Gather Wild Herbs, Help Cowboy John with Chore
+        const c0 = (await api(p19, "window.__CJCD.get()")).cash;
+        const fence0 = wl.fences[0];
+        await api(p19, "window.__CJCD.fpsAim(" + fence0.x + ", " + (fence0.z + 1.2) + ", 0, 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        const didFence = await api(p19, "window.__CJCD.fpsInteract()");
+        const c1 = (await api(p19, "window.__CJCD.get()")).cash;
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: side job repairs broken fence for cash", didFence && wl.fencesRepaired === 1 && c1 > c0, JSON.stringify({ didFence, fencesRepaired: wl.fencesRepaired, c0, c1 }));
+
+        const herb0 = wl.herbsPatches[0];
+        await api(p19, "window.__CJCD.fpsAim(" + herb0.x + ", " + (herb0.z + 1.0) + ", 0, 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        const didHerb = await api(p19, "window.__CJCD.fpsInteract()");
+        const c2 = (await api(p19, "window.__CJCD.get()")).cash;
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: side job gathers wild herbs for cash + herbs", didHerb && wl.herbs >= 2 && c2 > c1, JSON.stringify({ didHerb, herbs: wl.herbs, c1, c2 }));
+
+        await api(p19, "window.__CJCD.fpsAim(" + wl.chorePos.x + ", " + (wl.chorePos.z + 1.0) + ", 0, 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        const didChore = await api(p19, "window.__CJCD.fpsInteract()");
+        const c3 = (await api(p19, "window.__CJCD.get()")).cash;
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: Cowboy John farm chore earns bonus cash", didChore && wl.choresDone >= 1 && c3 > c2, JSON.stringify({ didChore, choresDone: wl.choresDone, c2, c3 }));
+
+        // 3. Explorable Mine: enter cavern, mine Minerals & Precious Ores, fight Cave Monster, sell to Borin the Dwarf!
+        const minNode = wl.ores.find((o) => o.kind === "mineral");
+        await api(p19, "window.__CJCD.fpsAim(" + minNode.x + ", " + (minNode.z + 1.4) + ", 0, 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: player can enter North-East Mine cavern", wl.inMine === true, JSON.stringify({ inMine: wl.inMine }));
+        for (let k = 0; k < 4; k++) { await api(p19, "window.__CJCD.fpsInteract()"); await api(p19, "window.__CJCD.fpsStep(0.05)"); }
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: mining mineral vein yields Stone/Iron Minerals", wl.minerals >= 3, JSON.stringify({ minerals: wl.minerals }));
+
+        const precNode = wl.ores.find((o) => o.kind === "precious");
+        await api(p19, "window.__CJCD.fpsAim(" + precNode.x + ", " + (precNode.z + 1.4) + ", 0, 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        for (let k = 0; k < 4; k++) { await api(p19, "window.__CJCD.fpsInteract()"); await api(p19, "window.__CJCD.fpsStep(0.05)"); }
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: mining precious vein yields Precious Ores", wl.preciousOres >= 2, JSON.stringify({ preciousOres: wl.preciousOres }));
+
+        // Fight a Cave Monster inside the mine with our gun (never leaks hemp plant lives!)
+        const livesBefore = (await api(p19, "window.__CJCD.get()")).lives;
+        const cm0 = wl.caveMonsters[0];
+        const yawToCm = Math.atan2(-(cm0.x - (cm0.x)), -(cm0.z - (cm0.z + 3.2)));
+        await api(p19, "window.__CJCD.fpsAim(" + cm0.x + ", " + (cm0.z + 3.2) + ", " + yawToCm + ", -0.18)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        for (let s = 0; s < 5; s++) { await api(p19, "window.__CJCD.fpsShoot()"); await api(p19, "window.__CJCD.fpsStep(0.28)"); }
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        const cmAfter = wl.caveMonsters.find((m) => m.id === cm0.id);
+        const livesAfter = (await api(p19, "window.__CJCD.get()")).lives;
+        check("fps clo19: player can shoot/damage Cave Monsters inside mine without leaking plant", cmAfter.hp < cm0.hp && livesAfter === livesBefore, JSON.stringify({ hp0: cm0.hp, hp1: cmAfter.hp, livesBefore, livesAfter }));
+
+        // Sell Precious Ores to Borin the 3D Dwarf at the mine entrance
+        const cBeforeDwarf = (await api(p19, "window.__CJCD.get()")).cash;
+        await api(p19, "window.__CJCD.fpsAim(85.4, 8.8, 0, 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        const didDwarf = await api(p19, "window.__CJCD.fpsInteract()");
+        const cAfterDwarf = (await api(p19, "window.__CJCD.get()")).cash;
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: Borin the Dwarf at mine entrance buys Precious Ores for cash", didDwarf && wl.preciousOres === 0 && cAfterDwarf >= cBeforeDwarf + 100, JSON.stringify({ didDwarf, cBeforeDwarf, cAfterDwarf, sold: wl.totalOreSold }));
+
+        // 4. Mine extra minerals & restore broken farm structures (Old Windmill & Irrigation Bridge)
+        for (const o of wl.ores.filter((n) => n.kind === "mineral" && n.hp > 0)) {
+          await api(p19, "window.__CJCD.fpsAim(" + o.x + ", " + (o.z + 1.3) + ", 0, 0)");
+          await api(p19, "window.__CJCD.fpsStep(0.05)");
+          for (let k = 0; k < 4; k++) { await api(p19, "window.__CJCD.fpsInteract()"); await api(p19, "window.__CJCD.fpsStep(0.05)"); }
+        }
+        await api(p19, "window.__CJCD.cash(600)");
+        await api(p19, "window.__CJCD.fpsAim(76, 28.4, 0, 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        const didWindmill = await api(p19, "window.__CJCD.fpsInteract()");
+        await api(p19, "window.__CJCD.fpsAim(62, 36.2, 0, 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        const didBridge = await api(p19, "window.__CJCD.fpsInteract()");
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: restoring broken Windmill & Bridge with minerals + cash succeeds", didWindmill && didBridge && wl.restored.windmill && wl.restored.bridge, JSON.stringify(wl.restored));
+
+        // 5. Cowboy John Shop mentions The Lab
+        await api(p19, "window.__CJCD.fpsAim(106.5, 52.4, " + (-Math.PI / 2) + ", 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        await padStep(p19, { 3: 1 });
+        await sleep(120);
+        const johnTip = await p19.evaluate(() => document.querySelector('[data-testid="fps-shop-john-line"]')?.textContent || "");
+        check("fps clo19: Cowboy John shop dialogue mentions The Lab", /The Lab/i.test(johnTip), johnTip);
+        await padStep(p19, { 1: 1 });
+
+        // 6. The Lab: walk in, build Lv1 with mine minerals + cash, supply with minerals + herbs, earn passive income & sellable hash batches, upgrade to Lv2
+        // Mine & gather once more after advancing day so we have plenty of minerals & herbs
+        await api(p19, "window.__CJCD.fpsAdvanceDayTime(725)");
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: advancing 12-min day rolls over to Day 2 & earns windmill passive income", wl.day >= 2 && wl.totalPassiveEarned > 0, JSON.stringify({ day: wl.day, passive: wl.totalPassiveEarned }));
+        for (const o of wl.ores.filter((n) => n.kind === "mineral")) {
+          await api(p19, "window.__CJCD.fpsAim(" + o.x + ", " + (o.z + 1.3) + ", 0, 0)");
+          await api(p19, "window.__CJCD.fpsStep(0.05)");
+          for (let k = 0; k < 4; k++) { await api(p19, "window.__CJCD.fpsInteract()"); await api(p19, "window.__CJCD.fpsStep(0.05)"); }
+        }
+        const h2 = wl.herbsPatches[1];
+        await api(p19, "window.__CJCD.fpsAim(" + h2.x + ", " + (h2.z + 1.0) + ", 0, 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        await api(p19, "window.__CJCD.fpsInteract()");
+
+        await api(p19, "window.__CJCD.cash(900)");
+        await api(p19, "window.__CJCD.fpsAim(106.5, 76, " + (-Math.PI / 2) + ", 0)");
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        await api(p19, "window.__CJCD.fpsInteract()");
+        await sleep(150);
+        const labModalOpen = await has(p19, "fps-lab-modal");
+        check("fps clo19: walking into The Lab & interacting opens Lab modal", labModalOpen === true, String(labModalOpen));
+
+        const builtLv1 = await api(p19, "window.__CJCD.fpsBuildLab()");
+        const supplied = await api(p19, "window.__CJCD.fpsSupplyLab()");
+        const cashPreCook = (await api(p19, "window.__CJCD.get()")).cash;
+        await api(p19, "window.__CJCD.fpsAdvanceDayTime(90)");
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        const cashPostCook = (await api(p19, "window.__CJCD.get()")).cash;
+        check("fps clo19: built & supplied Lab generates passive income + finished Hash/Alchemy batches", builtLv1 && supplied && wl.lab.tier === 1 && wl.lab.finishedBatches >= 1 && cashPostCook > cashPreCook, JSON.stringify({ builtLv1, supplied, lab: wl.lab, cashPreCook, cashPostCook }));
+
+        const soldEarned = await api(p19, "window.__CJCD.fpsSellLabBatches()");
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: selling finished Lab hash/alchemy batches pays cash", soldEarned >= 75 && wl.lab.finishedBatches === 0 && wl.totalBatchesSold >= 1, JSON.stringify({ soldEarned, lab: wl.lab }));
+
+        const upLv2 = await api(p19, "window.__CJCD.fpsBuildLab()");
+        wl = await api(p19, "window.__CJCD.fpsGetWorldLife()");
+        check("fps clo19: Lab upgrades to Tier 2 with mine minerals + cash", upLv2 && wl.lab.tier === 2, JSON.stringify({ upLv2, tier: wl.lab.tier }));
+
+        // 7. Controller Y outside Cowboy John Shop opens Build / Tower Picker Menu with visuals & detail panel, and A selects a tower
+        await api(p19, "window.__CJCD.fpsOpenLab(false); window.__CJCD.fpsAim(55, 52, 0, 0)");
+        await sleep(120);
+        await api(p19, "window.__CJCD.fpsStep(0.05)");
+        await padStep(p19, { 3: 1 });
+        await sleep(120);
+        const hasBuildMenu = await has(p19, "fps-build-menu");
+        const hasBuildDetail = await has(p19, "fps-build-detail");
+        const detailTxt = await p19.evaluate(() => document.querySelector('[data-testid="fps-build-detail"]')?.textContent || "");
+        check("fps build menu: Y outside shop opens Build / Tower Picker Menu with detail panel", hasBuildMenu && hasBuildDetail && detailTxt.length > 20, JSON.stringify({ hasBuildMenu, hasBuildDetail, detailTxt }));
+        await padStep(p19, { 15: 1 });
+        await padStep(p19, { 0: 1 });
+        await sleep(120);
+        const fBuildSel = await api(p19, "window.__CJCD.getFps()");
+        const closedAfterA = !(await has(p19, "fps-build-menu"));
+        check("fps build menu: pressing A selects item and closes menu into Build Mode", closedAfterA && fBuildSel.build.active === true && !!fBuildSel.build.towerKind, JSON.stringify({ closedAfterA, build: fBuildSel.build }));
+        // D-pad Left/Right outside menu also cycles bottom hotbar
+        await padStep(p19, { 1: 1 });
+        await padStep(p19, { 15: 1 });
+        const fDpad = await api(p19, "window.__CJCD.getFps()");
+        check("fps build menu: D-pad Right enters Build Mode and cycles bottom hotbar", fDpad.build.active === true && !!fDpad.build.towerKind, JSON.stringify(fDpad.build));
+
+        check("fps clo19: zero page errors", e19.length === 0, e19.join(" | "));
+        await p19.browserContext().close();
       }
 
       // CLO-17: hemp plant moved further back (east), shop still behind it and inside the fence

@@ -16,6 +16,8 @@ import type {
   GunUpgradeId,
 } from "./fpsTypes";
 import { getWallTierDef, gunUpgradeCost, isGunUpgradeLockedByShopTier } from "./fpsEngine";
+import { FPS_LAB_TIERS, formatDayClock, getLabTierDef } from "./fpsWorldLife";
+import type { FpsWorldLifeState } from "./fpsWorldLife";
 
 export interface FpsTowerOption {
   id: string;
@@ -24,6 +26,11 @@ export interface FpsTowerOption {
   cost: number;
   color: string;
   free?: boolean;
+  desc?: string;
+  role?: string;
+  dmg?: number;
+  range?: number;
+  rate?: number;
 }
 
 export interface FpsPlacedTowerInfo {
@@ -127,6 +134,15 @@ export interface FpsHudProps {
   onTouchFire: (firing: boolean) => void;
   onTouchJump: () => void;
   onTouchMelee: () => void;
+  worldLife: FpsWorldLifeState;
+  labOpen: boolean;
+  onSetLabOpen: (open: boolean) => void;
+  buildMenuOpen: boolean;
+  onSetBuildMenuOpen: (open: boolean) => void;
+  onInteract: () => void;
+  onBuildOrUpgradeLab: () => void;
+  onSupplyLab: () => void;
+  onSellLabBatches: () => void;
 }
 
 const pillBtn: React.CSSProperties = {
@@ -169,6 +185,7 @@ const modalCard: React.CSSProperties = {
 
 export function FpsHud(props: FpsHudProps): React.ReactElement {
   const [shopTab, setShopTab] = useState<"arsenal" | "gun" | "towers" | "supplies">("gun");
+  const [buildHoverId, setBuildHoverId] = useState<string>("wall");
   const joyRef = useRef<HTMLDivElement | null>(null);
   const joyTouchId = useRef<number>(-1);
   const [joyKnob, setJoyKnob] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -256,6 +273,24 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
             <span style={{ color: "#f5d76e" }}>{"$"}{props.cash}</span>
             {props.waving && <span style={{ color: "#9ee870" }}>🐛 {props.enemies}</span>}
           </div>
+          {(() => {
+            const clk = formatDayClock(props.worldLife.day, props.worldLife.dayTime);
+            return (
+              <div data-testid="fps-day-clock" style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 800, color: "#ffe9b0", background: props.worldLife.inMine ? "rgba(26,20,40,0.9)" : "rgba(32,24,14,0.86)", padding: "5px 9px", borderRadius: 10, border: props.worldLife.inMine ? "1px solid rgba(190,130,255,0.45)" : "1px solid rgba(255,214,120,0.3)" }}>
+                <span>{props.worldLife.inMine ? "⛏️" : clk.phase === "Dusk" ? "🌆" : clk.phase === "Afternoon" ? "🌇" : "☀️"}</span>
+                <span>{clk.clock}</span>
+                <span style={{ fontSize: 10, color: props.worldLife.inMine ? "#d4a8ff" : "#d8c498" }}>{props.worldLife.inMine ? "Mine" : clk.phase}</span>
+              </div>
+            );
+          })()}
+          <div data-testid="fps-resources" style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 11, fontWeight: 800, color: "#e8f0dc", background: "rgba(24,30,26,0.86)", padding: "5px 9px", borderRadius: 10, border: "1px solid rgba(130,220,170,0.28)" }}>
+            <span title="Mine Minerals (for Farm Restorations & The Lab)">⛏ {props.worldLife.minerals}</span>
+            <span title="Precious Ores (sell to Borin the Dwarf at the Mine)" style={{ color: "#ffd868" }}>💎 {props.worldLife.preciousOres}</span>
+            <span title="Wild Herbs / Hemp Trim (supply The Lab)" style={{ color: "#78f098" }}>🌱 {props.worldLife.herbs}</span>
+            {props.worldLife.lab.tier > 0 && (
+              <span title="Finished Hash/Alchemy Batches ready at The Lab" style={{ color: "#90ffd0" }}>🧪 {props.worldLife.lab.finishedBatches}</span>
+            )}
+          </div>
           <div data-testid="fps-player-hp" style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontWeight: 800, color: "#f3e6c8", background: "rgba(32,22,14,0.84)", padding: "5px 8px", borderRadius: 9, border: "1px solid rgba(243,230,200,0.22)" }}>
             <span style={{ color: hpPct > 35 ? "#6ee880" : "#ff6050" }}>HP {Math.ceil(props.playerHp)}/{props.playerMaxHp}</span>
             <div style={{ width: 54, height: 7, background: "#1b120c", borderRadius: 4, overflow: "hidden" }}>
@@ -336,7 +371,7 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
       </div>
 
       {/* Crosshair */}
-      {!props.shopOpen && !props.lookOpen && !props.inspectTower && (
+      {!props.shopOpen && !props.labOpen && !props.buildMenuOpen && !props.lookOpen && !props.inspectTower && (
         <div data-testid="fps-crosshair" data-locked={props.aimAssistLocked ? "1" : "0"} style={{
           position: "fixed", left: "50%", top: "50%", transform: "translate(-50%,-50%)",
           width: props.aimAssistLocked ? (props.aiming ? 14 : 20) : (props.aiming ? 18 : 26), height: props.aimAssistLocked ? (props.aiming ? 14 : 20) : (props.aiming ? 18 : 26),
@@ -399,10 +434,25 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
         </div>
       )}
 
-      {/* Between-wave calm prep cue */}
-      {!props.waving && props.strainName && !props.shopOpen && !props.lookOpen && !props.nearShop && (
+      {/* World-life Proximity Interact Prompt (Fences, Herbs, Chores, Restorations, Mine Ores, Dwarf, The Lab) */}
+      {props.worldLife.nearby && !props.shopOpen && !props.labOpen && !props.lookOpen && !props.nearShop && (
+        <div data-testid="fps-interact-prompt" style={{ position: "fixed", left: "50%", top: "59%", transform: "translateX(-50%)", pointerEvents: "auto" }}>
+          <button
+            type="button"
+            data-testid="fps-interact-btn"
+            onClick={props.onInteract}
+            style={{ ...pillBtn, background: "rgba(24,58,48,0.95)", borderColor: "#68f0b8", fontSize: 13, padding: "8px 15px", display: "flex", flexDirection: "column", alignItems: "center", gap: 2 }}
+          >
+            <span>[E / X] {props.worldLife.nearby.label}</span>
+            <span style={{ fontSize: 10, color: "#c8f6e0", fontWeight: 600 }}>{props.worldLife.nearby.detail}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Between-wave free-roam prep cue */}
+      {!props.waving && props.strainName && !props.shopOpen && !props.labOpen && !props.lookOpen && !props.nearShop && (
         <div data-testid="fps-prep-banner" style={{ position: "fixed", left: "50%", top: 56, transform: "translateX(-50%)", background: "rgba(26,44,20,0.84)", color: "#d8f0c0", padding: "4px 12px", borderRadius: 9, fontSize: 11, fontWeight: 700, border: "1px solid rgba(140,210,100,0.4)" }}>
-          Prep Time — Walk behind the plant to Cowboy John Shop, place walls/towers, or press Start Wave {props.wave}
+          Free Roam — Mine north-east ores, do side jobs, restore the farm &amp; build The Lab, or press Start Wave {props.wave}
         </div>
       )}
 
@@ -535,12 +585,36 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
           </div>
 
           {/* Bottom Tower + Wall Build Bar */}
+          {props.padConnected && (
+            <div data-testid="fps-pad-hotbar-hint" style={{
+              position: "fixed", left: "50%", bottom: 48, transform: "translateX(-50%)",
+              background: "rgba(24,18,12,0.84)", color: "#f5dfa8", padding: "3px 10px",
+              borderRadius: 8, fontSize: 10, fontWeight: 700, border: "1px solid rgba(243,230,200,0.28)",
+              whiteSpace: "nowrap",
+            }}>
+              Y Build Menu · ◀ D-Pad ▶ Cycle · A/X Place · B Cancel
+            </div>
+          )}
           <div style={{
             position: "fixed", left: 10, right: 10, bottom: 8,
             display: "flex", gap: 5, overflowX: "auto", padding: "4px 6px",
             background: "rgba(26,18,12,0.84)", borderRadius: 10, border: "1px solid rgba(243,230,200,0.22)",
             pointerEvents: "auto",
           }}>
+            <button
+              type="button"
+              data-testid="fps-build-menu-btn"
+              onClick={() => props.onSetBuildMenuOpen(true)}
+              style={{
+                flex: "0 0 auto",
+                background: "rgba(64,46,20,0.92)",
+                color: "#ffe488",
+                border: "1px solid #e8b848",
+                borderRadius: 8, padding: "4px 8px", fontSize: 11, fontWeight: 800, cursor: "pointer",
+              }}
+            >
+              🔨 Build (Y)
+            </button>
             <button
               type="button"
               data-testid="fps-tower-wall"
@@ -584,6 +658,216 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
         </>
       )}
 
+      {/* Build / Tower Picker Menu (Y outside Cowboy John Shop) */}
+      {props.buildMenuOpen && (() => {
+        const items: Array<{ id: string; name: string; short: string; cost: number; color: string; icon: string; desc: string; role: string; stats: string; free?: boolean }> = [
+          {
+            id: "wall",
+            name: "Defense Wall (Lv" + wallDef.tier + ")",
+            short: "Wall",
+            cost: wallDef.cost,
+            color: "#b87c42",
+            icon: "🧱",
+            role: "Barricade",
+            desc: "Sturdy destructible ranch barricade that blocks and absorbs bug swarms while your guns & towers shred them.",
+            stats: "HP " + wallDef.hp + " · Tier " + wallDef.tier + "/3 (Upgrade at Cowboy John Shop)",
+          },
+          ...props.towerOptions.map((tw) => ({
+            id: tw.id,
+            name: tw.name,
+            short: tw.short,
+            cost: tw.free ? 0 : tw.cost,
+            color: tw.color,
+            icon: tw.id === "ladybug" ? "🐞" : tw.id === "neem" ? "🧴" : tw.id === "garlic" ? "🧄" : tw.id === "scarecrow" ? "🌾" : tw.id === "uv" ? "🟣" : tw.id === "mantis" ? "🦗" : "🌿",
+            role: tw.role || "Defense Tower",
+            desc: tw.desc || "Automated farm defense tower that protects your hemp crop.",
+            stats: "DMG " + (tw.dmg ?? "-") + " · Range " + (tw.range ?? "-") + " · Rate " + (tw.rate ?? "-") + "/s",
+            free: tw.free,
+          })),
+        ];
+        const focused = items.find((it) => it.id === buildHoverId) ?? items[0];
+        const canAffordFocused = focused.free || props.cash >= focused.cost;
+        return (
+          <div style={modalBackdrop} data-testid="fps-build-menu">
+            <div style={{ ...modalCard, maxWidth: 640, borderColor: "#f0c25a" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 18, color: "#ffe596" }}>🔨 Build &amp; Tower Picker — {"$"}{props.cash}</h3>
+                  <div style={{ fontSize: 11, color: "#d8c49a" }}>D-Pad / Stick to browse · A / Click to place · B / Y to close</div>
+                </div>
+                <button type="button" data-testid="fps-build-menu-close" onClick={() => props.onSetBuildMenuOpen(false)} style={pillBtn}>✕ Close</button>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr", gap: 10 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6, maxHeight: 300, overflowY: "auto" }}>
+                  {items.map((it) => {
+                    const afford = it.free || props.cash >= it.cost;
+                    const isFocused = focused.id === it.id;
+                    return (
+                      <button
+                        key={it.id}
+                        type="button"
+                        data-testid={"fps-build-pick-" + it.id}
+                        onMouseEnter={() => setBuildHoverId(it.id)}
+                        onFocus={() => setBuildHoverId(it.id)}
+                        onClick={() => {
+                          props.onSelectTowerToPlace(it.id);
+                          props.onSetBuildMenuOpen(false);
+                        }}
+                        style={{
+                          display: "flex", alignItems: "center", gap: 8, padding: "8px 9px",
+                          borderRadius: 10, cursor: "pointer", textAlign: "left",
+                          background: isFocused ? "rgba(92,66,28,0.95)" : "rgba(36,26,18,0.88)",
+                          border: "2px solid " + (isFocused ? "#ffd866" : "rgba(243,230,200,0.22)"),
+                          color: afford ? "#f8eed6" : "#9c8a72",
+                        }}
+                      >
+                        <div style={{
+                          width: 34, height: 34, borderRadius: 8, flex: "0 0 auto",
+                          background: it.color, display: "flex", alignItems: "center", justifyContent: "center",
+                          fontSize: 18, boxShadow: "inset 0 0 8px rgba(0,0,0,0.35)",
+                        }}>
+                          {it.icon}
+                        </div>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12, fontWeight: 800, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{it.short}</div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: afford ? "#f5d76e" : "#e07060" }}>
+                            {it.free ? "FREE" : "$" + it.cost}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Live Detail & Description Panel */}
+                <div data-testid="fps-build-detail" style={{
+                  background: "rgba(24,18,12,0.85)", border: "1px solid rgba(240,194,90,0.38)",
+                  borderRadius: 12, padding: 12, display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 8,
+                }}>
+                  <div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+                      <div style={{
+                        width: 46, height: 46, borderRadius: 10, background: focused.color,
+                        display: "flex", alignItems: "center", justifyContent: "center", fontSize: 26,
+                      }}>
+                        {focused.icon}
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 15, fontWeight: 800, color: "#ffe596" }}>{focused.name}</div>
+                        <div style={{ fontSize: 11, color: "#c9b58e", fontWeight: 700 }}>{focused.role}</div>
+                      </div>
+                    </div>
+                    <div style={{ fontSize: 12, color: "#efe2c4", lineHeight: 1.4, marginBottom: 8 }}>{focused.desc}</div>
+                    <div style={{ fontSize: 11, color: "#9ee8a0", fontWeight: 700, background: "rgba(40,66,38,0.45)", padding: "5px 8px", borderRadius: 7 }}>
+                      {focused.stats}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12, fontWeight: 800, color: canAffordFocused ? "#7ef098" : "#ff8274" }}>
+                    {focused.free ? "✓ First Tower Free!" : canAffordFocused ? "✓ Affordable ($" + focused.cost + ") — Press A to Place" : "✕ Need $" + (focused.cost - props.cash) + " more"}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* The Lab Modal (Hash & Alchemy Passive Income + Sellable Batches) */}
+      {props.labOpen && (() => {
+        const lab = props.worldLife.lab;
+        const curTier = lab.tier > 0 ? getLabTierDef(lab.tier) : null;
+        const nextTier = FPS_LAB_TIERS.find((t) => t.tier === lab.tier + 1) ?? null;
+        const canUpgrade = !!nextTier && props.cash >= nextTier.cashCost && props.worldLife.minerals >= nextTier.mineralCost;
+        const canSupply = lab.tier > 0 && props.worldLife.minerals >= 1 && props.worldLife.herbs >= 1;
+        const batchSaleTotal = curTier ? lab.finishedBatches * curTier.batchValue : 0;
+        return (
+          <div style={modalBackdrop} data-testid="fps-lab-modal">
+            <div style={{ ...modalCard, borderColor: "#4ce8a0", background: "#142422" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 18, color: "#98ffcf" }}>🧪 THE LAB {curTier ? "· " + curTier.name : "· Run-Down Ruins"}</h3>
+                  <div style={{ fontSize: 11, color: "#b6e6d0" }}>
+                    Cash: {"$"}{props.cash} · ⛏ Minerals: {props.worldLife.minerals} · 🌱 Herbs: {props.worldLife.herbs}
+                  </div>
+                </div>
+                <button type="button" data-testid="fps-lab-close" onClick={() => props.onSetLabOpen(false)} style={pillBtn}>✕ Close</button>
+              </div>
+
+              {lab.tier === 0 ? (
+                <div style={{ background: "rgba(255,180,70,0.12)", border: "1px solid rgba(255,180,70,0.4)", borderRadius: 10, padding: 12, marginBottom: 10, fontSize: 12, color: "#ffe6b0" }}>
+                  The Lab is run-down! Gather <strong>Minerals</strong> from the North-East Mine to build it and start generating passive income + sellable Hash &amp; Alchemy batches between waves.
+                </div>
+              ) : (
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 10 }}>
+                  <div style={{ background: "rgba(20,56,46,0.7)", border: "1px solid rgba(90,230,160,0.35)", borderRadius: 10, padding: 10 }}>
+                    <div style={{ fontSize: 11, color: "#98e8c0", fontWeight: 700 }}>Active Supplies</div>
+                    <div style={{ fontSize: 15, fontWeight: 800, color: "#e8fff4", marginTop: 2 }}>
+                      ⛏ {lab.mineralSupply} Minerals · 🌱 {lab.herbSupply} Herbs
+                    </div>
+                    <div style={{ fontSize: 11, color: "#b8e6d0", marginTop: 4 }}>
+                      Passive Income: <strong>+{"$"}{curTier?.passivePer30s}/30s</strong> while supplied
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="fps-lab-supply-btn"
+                      disabled={!canSupply}
+                      onClick={props.onSupplyLab}
+                      style={{ ...pillBtn, marginTop: 8, width: "100%", background: canSupply ? "#1e7a56" : "#2b3a36", borderColor: canSupply ? "#6ef0b4" : "#4a5c56" }}
+                    >
+                      + Supply Lab (Uses Minerals &amp; Herbs)
+                    </button>
+                  </div>
+
+                  <div style={{ background: "rgba(38,44,24,0.72)", border: "1px solid rgba(240,210,100,0.38)", borderRadius: 10, padding: 10 }}>
+                    <div style={{ fontSize: 11, color: "#ffe28a", fontWeight: 700 }}>Hash &amp; Alchemy Batches</div>
+                    <div style={{ fontSize: 15, fontWeight: 800, color: "#fff5cc", marginTop: 2 }}>
+                      🧪 {lab.finishedBatches} / {curTier?.maxBatches} Ready ({"$"}{curTier?.batchValue} ea)
+                    </div>
+                    <div style={{ width: "100%", height: 8, background: "#1b241c", borderRadius: 4, overflow: "hidden", marginTop: 6 }}>
+                      <div style={{ width: Math.round(lab.batchProgress * 100) + "%", height: "100%", background: "#52f0a8" }} />
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="fps-lab-sell-btn"
+                      disabled={lab.finishedBatches <= 0}
+                      onClick={props.onSellLabBatches}
+                      style={{ ...pillBtn, marginTop: 8, width: "100%", background: lab.finishedBatches > 0 ? "#9c6d18" : "#2e2a20", borderColor: lab.finishedBatches > 0 ? "#ffd966" : "#4c4636" }}
+                    >
+                      {lab.finishedBatches > 0 ? "💰 Sell " + lab.finishedBatches + " Batches (+$" + batchSaleTotal + ")" : "Cooking Batches..."}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {nextTier ? (
+                <div style={{ background: "rgba(30,60,54,0.65)", border: "1px solid rgba(110,240,180,0.4)", borderRadius: 10, padding: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 800, color: "#b6ffdc" }}>{lab.tier === 0 ? "Build" : "Upgrade to"} {nextTier.name}</div>
+                    <div style={{ fontSize: 11, color: "#cdece0" }}>
+                      Passive +{"$"}{nextTier.passivePer30s}/30s · Batches {"$"}{nextTier.batchValue} ea · Max {nextTier.maxBatches} stored
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="fps-lab-upgrade-btn"
+                    disabled={!canUpgrade}
+                    onClick={props.onBuildOrUpgradeLab}
+                    style={{ ...pillBtn, background: canUpgrade ? "#268a5c" : "#2a3834", borderColor: canUpgrade ? "#78ffbe" : "#485852", whiteSpace: "nowrap" }}
+                  >
+                    {"$"}{nextTier.cashCost} + ⛏{nextTier.mineralCost}
+                  </button>
+                </div>
+              ) : (
+                <div style={{ fontSize: 12, color: "#98ffcf", textAlign: "center", fontWeight: 700 }}>
+                  ✨ Master Alchemy Lab Maxed Out! Keep it supplied with Minerals &amp; Herbs.
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Cowboy John Shop Modal */}
       {props.shopOpen && (
         <div style={modalBackdrop} data-testid="fps-shop">
@@ -593,7 +877,7 @@ export function FpsHud(props: FpsHudProps): React.ReactElement {
                 {props.drawJohn && <ShopJohnPortrait draw={props.drawJohn} />}
                 <div>
                   <h3 style={{ margin: 0, fontSize: 17 }}>🤠 Cowboy John Shop · Tier {props.gun.shopTier} — {"$"}{props.cash}</h3>
-                  {props.drawJohn && <div data-testid="fps-shop-john-line" style={{ fontSize: 11, fontStyle: "italic", color: "#e8d6b0", lineHeight: 1.25 }}>Behind the counter: "Step right up, farmhand — guns, walls, towers and supplies!"</div>}
+                  {props.drawJohn && <div data-testid="fps-shop-john-line" style={{ fontSize: 11, fontStyle: "italic", color: "#e8d6b0", lineHeight: 1.25 }}>Behind the counter: "Step right up! Between waves, haul minerals from the North-East Mine to build The Lab out east — makes steady passive cash &amp; sellable hash batches!"</div>}
                 </div>
               </div>
               <button type="button" data-testid="fps-shop-close" onClick={() => props.onSetShopOpen(false)} style={pillBtn}>Close (B)</button>

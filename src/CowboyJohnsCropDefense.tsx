@@ -8,6 +8,8 @@ import { canOpenFpsShop, createFpsState, ensureFpsEmergencyAmmo, ensureFpsEnemyM
 import type { FpsSimEnemy, FpsState } from "./fps/fpsEngine";
 import { FpsWorldRenderer } from "./fps/fpsRenderer";
 import { FpsHud } from "./fps/fpsHud";
+import { buildOrUpgradeLab, performWorldInteract, sellLabBatches, serializeWorldLife, stepWorldLife, supplyTheLab } from "./fps/fpsWorldLife";
+import type { FpsWorldLifePersist } from "./fps/fpsWorldLife";
 import type { FpsPlacedTowerInfo, FpsTowerOption } from "./fps/fpsHud";
 
 /* ============================================================
@@ -84,7 +86,7 @@ interface SaveData {
   /** Wave-10 plant mutation (added later; old saves have none). */
   mut?: Strain; mutOffer?: Strain[] | null;
   /** Optional First-Person mode & gun upgrades (old saves omit these). */
-  mode?: GameMode; gun?: FpsGunState;
+  mode?: GameMode; gun?: FpsGunState; worldLife?: FpsWorldLifePersist;
 }
 type BlessId = "tier" | "dust" | "shield" | "buff" | "lasso" | "roots";
 interface BlessPick { id: BlessId; kind?: TowerId }
@@ -552,7 +554,7 @@ function simToSave(s: Sim): SaveData {
     strain: s.strain ?? undefined, crops: s.crops.map((c) => ({ kind: c.kind, x: c.x, y: c.y })), planting: s.planting,
     blessings: s.blessings.map((b) => ({ ...b })), bc: { ...s.bc }, blessOffer: s.blessOffer ? s.blessOffer.map((b) => ({ ...b })) : null,
     mut: s.mut ?? undefined, mutOffer: s.mutOffer ? s.mutOffer.slice() : null,
-    mode: s.fpsMode ? "fps" : "td", gun: { ...s.fps.gun },
+    mode: s.fpsMode ? "fps" : "td", gun: { ...s.fps.gun }, worldLife: serializeWorldLife(s.fps.worldLife),
   };
 }
 function exportCodeFrom(data: SaveData): string {
@@ -4583,7 +4585,8 @@ function endWave(s: Sim): void {
   s.spawnQ = [];
   const bonus = 50 + s.wave * 5;
   const clover = s.crops.filter((c) => c.kind === "clover").length * CLOVER_BONUS;
-  s.cash += bonus + clover;
+  const windmillBonus = s.fpsMode && s.fps.worldLife.restored.windmill ? 35 : 0;
+  s.cash += bonus + clover + windmillBonus;
   addFloat(s, WW * 0.5, 80, `Wave ${s.wave} cleared  +$${bonus}${clover ? `  (+$${clover} clover)` : ""}`, "#7bc96f");
   if (s.wave === MAX_WAVE && !s.won40) {
     s.won40 = true;
@@ -4840,7 +4843,7 @@ function applySave(d: SaveData): Sim {
     }
   }
   s.fpsMode = d.mode === "fps" ? true : d.mode === "td" ? false : SETTINGS.mode === "fps";
-  s.fps = createFpsState(normalizeGunState(d.gun));
+  s.fps = createFpsState(normalizeGunState(d.gun), d.worldLife ?? null);
   s.planting = !s.fpsMode && d.planting === true && s.wave === 1;
   s.speed = d.speed === 2 || d.speed === 4 || d.speed === 1 ? normSpeed(d.speed) : SETTINGS.speed;
   setSpeedPref(s.speed);
@@ -5340,7 +5343,7 @@ const FPS_MENU_IDS = [
   "exit-screen", "exit-ask", "save-sheet", "restart-confirm", "help",
   "john-intro", "joe-hello", "joe-reveal",
   "strain-pick", "bless-card", "mut-card",
-  "fps-shop", "fps-look-modal", "fps-tower-modal",
+  "fps-build-menu", "fps-lab-modal", "fps-shop", "fps-look-modal", "fps-tower-modal",
   "paused", "victory", "defeat",
 ];
 interface FpsNavState { menu: string | null; idx: number; dir: number; repeatT: number; el: HTMLElement | null }
@@ -5369,6 +5372,7 @@ function fpsMarkFocus(nav: FpsNavState, items: HTMLElement[]): void {
   el.style.outline = "3px solid #ffe066";
   el.style.outlineOffset = "2px";
   el.style.boxShadow = "0 0 0 6px rgba(255,224,102,0.35)";
+  if (nav.menu === "fps-build-menu") el.focus();
   nav.el = el;
   try { el.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch { /* ignore */ }
 }
@@ -5443,12 +5447,14 @@ export default function CowboyJohnsCropDefense() {
     lastY: 0,
   });
   const [fpsShopOpen, setFpsShopOpen] = useState(false);
+  const [fpsLabOpen, setFpsLabOpen] = useState(false);
+  const [fpsBuildMenuOpen, setFpsBuildMenuOpen] = useState(false);
   const [fpsLookOpen, setFpsLookOpen] = useState(false);
   const [fpsInspectId, setFpsInspectId] = useState<number | null>(null);
   const [, setFpsTick] = useState(0);
-  const fpsModalRef = useRef({ shop: false, look: false, inspect: null as number | null });
+  const fpsModalRef = useRef({ shop: false, lab: false, buildMenu: false, look: false, inspect: null as number | null });
   const fpsNavRef = useRef<FpsNavState>({ menu: null, idx: 0, dir: 0, repeatT: 0, el: null });
-  fpsModalRef.current = { shop: fpsShopOpen, look: fpsLookOpen, inspect: fpsInspectId };
+  fpsModalRef.current = { shop: fpsShopOpen, lab: fpsLabOpen, buildMenu: fpsBuildMenuOpen, look: fpsLookOpen, inspect: fpsInspectId };
 
   const setModePref = useCallback((m: GameMode): void => {
     SETTINGS.mode = m;
@@ -5502,6 +5508,45 @@ export default function CowboyJohnsCropDefense() {
     const perks = getCombinedStrainPerks(s.strain, s.mut);
     return performFpsMelee(s.fps, s.enemies as unknown as FpsSimEnemy[], perks, s.time, makeFpsCombatCb(s));
   }, []);
+
+  const fpsInteractNow = useCallback((): boolean => {
+    const s = sim.current;
+    if (!s || !s.fpsMode) return false;
+    const res = performWorldInteract(s.fps.worldLife, s.cash, {
+      deltaCash: (d) => { s.cash = Math.max(0, s.cash + d); },
+      onHint: (txt) => { s.fps.hintText = txt; s.fps.hintT = 3.0; },
+      onOpenLab: () => { setFpsLabOpen(true); document.exitPointerLock?.(); },
+    });
+    if (res.ok) { persist(s); bump(); }
+    return res.ok;
+  }, [bump]);
+
+  const fpsBuildOrUpgradeLabNow = useCallback((): boolean => {
+    const s = sim.current;
+    if (!s || !s.fpsMode) return false;
+    const res = buildOrUpgradeLab(s.fps.worldLife, s.cash, (d) => { s.cash = Math.max(0, s.cash + d); });
+    s.fps.hintText = res.msg; s.fps.hintT = 3.2;
+    if (res.ok) { persist(s); bump(); }
+    return res.ok;
+  }, [bump]);
+
+  const fpsSupplyLabNow = useCallback((): boolean => {
+    const s = sim.current;
+    if (!s || !s.fpsMode) return false;
+    const res = supplyTheLab(s.fps.worldLife);
+    s.fps.hintText = res.msg; s.fps.hintT = 2.8;
+    if (res.ok) { persist(s); bump(); }
+    return res.ok;
+  }, [bump]);
+
+  const fpsSellLabBatchesNow = useCallback((): number => {
+    const s = sim.current;
+    if (!s || !s.fpsMode) return 0;
+    const res = sellLabBatches(s.fps.worldLife, (d) => { s.cash = Math.max(0, s.cash + d); });
+    s.fps.hintText = res.msg; s.fps.hintT = 3.0;
+    if (res.ok) { persist(s); bump(); }
+    return res.earn;
+  }, [bump]);
 
   const trySetFpsShopOpen = useCallback((wantOpen: boolean): boolean => {
     if (!wantOpen) {
@@ -5745,6 +5790,9 @@ export default function CowboyJohnsCropDefense() {
       if (found.id === "paused") {
         const i = items.findIndex((el) => el.getAttribute("data-testid") === "resume");
         if (i >= 0) nav.idx = i;
+      } else if (found.id === "fps-build-menu") {
+        const i = items.findIndex((el) => el.getAttribute("data-testid") === "fps-build-pick-wall");
+        if (i >= 0) nav.idx = i;
       }
     }
     if (items.length === 0) return true;
@@ -5786,10 +5834,13 @@ export default function CowboyJohnsCropDefense() {
       bump();
       return true;
     }
+    if (found.id === "fps-build-menu" && pad.justY) { setFpsBuildMenuOpen(false); fpsClearFocus(nav); bump(); return true; }
     if (pad.justB || pad.justStart) {
       const byTest = (t: string): HTMLElement | undefined => items.find((el) => el.getAttribute("data-testid") === t);
       let handled = false;
-      if (found.id === "fps-shop") { setFpsShopOpen(false); handled = true; }
+      if (found.id === "fps-build-menu") { setFpsBuildMenuOpen(false); handled = true; }
+      else if (found.id === "fps-lab-modal") { setFpsLabOpen(false); handled = true; }
+      else if (found.id === "fps-shop") { setFpsShopOpen(false); handled = true; }
       else if (found.id === "fps-look-modal") { setFpsLookOpen(false); handled = true; }
       else if (found.id === "fps-tower-modal") { setFpsInspectId(null); handled = true; }
       else if (found.id === "paused" && pad.justStart) { s.screen = "play"; handled = true; }
@@ -5823,7 +5874,7 @@ export default function CowboyJohnsCropDefense() {
       return;
     }
     const menuOpen = s.screen !== "play" || !!s.john?.modal || !s.strain || !!s.blessOffer || !!s.mutOffer || !!s.cut
-      || fpsModalRef.current.shop || fpsModalRef.current.look || fpsModalRef.current.inspect !== null
+      || fpsModalRef.current.shop || fpsModalRef.current.lab || fpsModalRef.current.buildMenu || fpsModalRef.current.look || fpsModalRef.current.inspect !== null
       || hudRef.current.exitAsk || hudRef.current.saveOpen || hudRef.current.confirmRestart || hudRef.current.showingHelp || hudRef.current.exitScreen;
     if (menuOpen && stepFpsMenuNav(s, pad, dt)) {
       inp.mouseDx = 0; inp.mouseDy = 0;
@@ -5841,12 +5892,14 @@ export default function CowboyJohnsCropDefense() {
     }
     if (pad.justY && s.strain && !s.john?.modal && !s.blessOffer && !s.mutOffer) {
       if (fpsModalRef.current.shop) setFpsShopOpen(false);
-      else trySetFpsShopOpen(true);
+      else if (fpsModalRef.current.buildMenu) setFpsBuildMenuOpen(false);
+      else if (s.fps.player.nearShop) trySetFpsShopOpen(true);
+      else { setFpsBuildMenuOpen(true); document.exitPointerLock?.(); }
       return;
     }
     if (pad.justB) {
-      if (fpsModalRef.current.shop || fpsModalRef.current.look || fpsModalRef.current.inspect !== null) {
-        setFpsShopOpen(false); setFpsLookOpen(false); setFpsInspectId(null);
+      if (fpsModalRef.current.shop || fpsModalRef.current.lab || fpsModalRef.current.buildMenu || fpsModalRef.current.look || fpsModalRef.current.inspect !== null) {
+        setFpsShopOpen(false); setFpsLabOpen(false); setFpsBuildMenuOpen(false); setFpsLookOpen(false); setFpsInspectId(null);
         return;
       } else if (s.fps.build.active) {
         s.fps.build.active = false; s.fps.build.towerKind = null;
@@ -5859,21 +5912,24 @@ export default function CowboyJohnsCropDefense() {
       startWave(s); bump();
     }
 
-    const modalBlocked = !!s.john?.modal || !s.strain || !!s.blessOffer || !!s.mutOffer || !!s.cut || fpsModalRef.current.shop || fpsModalRef.current.look || fpsModalRef.current.inspect !== null;
+    const modalBlocked = !!s.john?.modal || !s.strain || !!s.blessOffer || !!s.mutOffer || !!s.cut || fpsModalRef.current.shop || fpsModalRef.current.lab || fpsModalRef.current.buildMenu || fpsModalRef.current.look || fpsModalRef.current.inspect !== null;
     if (modalBlocked) {
       inp.mouseDx = 0; inp.mouseDy = 0;
       return;
     }
 
-    // D-pad Left/Right switches owned guns cleanly during gameplay; D-pad Up cycles build mode
-    if (pad.justDpadLeft) fpsCycleWeapon(-1);
-    else if (pad.justDpadRight) fpsCycleWeapon(1);
-
+    // D-pad Left/Right/Up directly enter Build Mode & cycle the bottom hotbar; D-pad Down switches guns
     const buildList = ["wall", ...towersFor(s.strain, s.mut).map((d) => d.id)];
-    if (pad.justDpadUp && buildList.length > 0) {
+    if (pad.justDpadLeft && buildList.length > 0) {
+      const curIdx = buildList.indexOf(s.fps.build.towerKind ?? "");
+      s.fps.build.active = true;
+      s.fps.build.towerKind = buildList[curIdx < 0 ? buildList.length - 1 : (curIdx - 1 + buildList.length) % buildList.length];
+    } else if ((pad.justDpadRight || pad.justDpadUp) && buildList.length > 0) {
       const curIdx = buildList.indexOf(s.fps.build.towerKind ?? "");
       s.fps.build.active = true;
       s.fps.build.towerKind = buildList[curIdx < 0 ? 0 : (curIdx + 1) % buildList.length];
+    } else if (pad.justDpadDown) {
+      fpsCycleWeapon(1);
     }
     if (pad.justLB) {
       if (s.fps.build.active && buildList.length > 0) {
@@ -5894,6 +5950,7 @@ export default function CowboyJohnsCropDefense() {
     if (pad.justX) {
       if (s.fps.build.active) fpsPlaceNow(s);
       else if (s.fps.player.nearShop) trySetFpsShopOpen(true);
+      else if (s.fps.worldLife.nearby) fpsInteractNow();
       else if (s.fps.build.lookedTowerId !== null) setFpsInspectId(s.fps.build.lookedTowerId);
       else startFpsReload(s.fps);
     }
@@ -5933,6 +5990,22 @@ export default function CowboyJohnsCropDefense() {
     stepFpsPowerups(s.fps, dt, {
       addCash: (n) => { s.cash += n; bump(); },
       healPlant: (n) => { s.lives = Math.min(s.maxLives, s.lives + n); bump(); },
+    });
+    stepWorldLife(s.fps.worldLife, s.fps.player, dt, {
+      addCash: (n) => { s.cash += n; bump(); },
+      onHint: (txt) => { s.fps.hintText = txt; s.fps.hintT = 3.0; },
+      damagePlayer: (dmg) => {
+        s.fps.player.hp = Math.max(0, s.fps.player.hp - dmg);
+        s.fps.player.hurtT = 0.35;
+        if (s.fps.player.hp <= 0) {
+          s.fps.player.hp = s.fps.player.maxHp;
+          s.fps.player.x = 85.4;
+          s.fps.player.z = 11.5;
+          s.fps.hintText = "Knocked out in the mine! Borin pulled you back outside.";
+          s.fps.hintT = 3.5;
+        }
+        bump();
+      },
     });
 
     updateFpsAimTargets(s.fps, s.towers, (kind, x, y) => canPlaceAt(s, kind as TowerId, x, y));
@@ -6345,9 +6418,11 @@ export default function CowboyJohnsCropDefense() {
       if (e.code === "Space") { e.preventDefault(); fpsInputRef.current.jumpQueued = true; }
       else if (e.code === "KeyF" || e.code === "KeyV") { fpsInputRef.current.meleeQueued = true; }
       else if (e.code === "KeyR") { fpsReloadNow(); }
-      else if (e.code === "KeyB") { e.preventDefault(); if (fpsModalRef.current.shop) setFpsShopOpen(false); else trySetFpsShopOpen(true); }
+      else if (e.code === "KeyB") { e.preventDefault(); if (fpsModalRef.current.shop) setFpsShopOpen(false); else if (fpsModalRef.current.buildMenu) setFpsBuildMenuOpen(false); else if (s.fps.player.nearShop) trySetFpsShopOpen(true); else { setFpsBuildMenuOpen(true); document.exitPointerLock?.(); } }
       else if (e.code === "KeyE") {
-        if (s.fps.player.nearShop) { if (fpsModalRef.current.shop) setFpsShopOpen(false); else trySetFpsShopOpen(true); }
+        if (fpsModalRef.current.lab) { setFpsLabOpen(false); }
+        else if (s.fps.player.nearShop) { if (fpsModalRef.current.shop) setFpsShopOpen(false); else trySetFpsShopOpen(true); }
+        else if (s.fps.worldLife.nearby) { fpsInteractNow(); }
         else if (s.fps.build.lookedTowerId !== null) setFpsInspectId(s.fps.build.lookedTowerId);
         else trySetFpsShopOpen(true);
       }
@@ -6458,6 +6533,13 @@ export default function CowboyJohnsCropDefense() {
       fpsPlaceTower: () => boolean;
       fpsUpgradeTower: (id: number, path: 0 | 1) => boolean;
       fpsStep: (dt: number) => void;
+      fpsGetWorldLife: () => unknown;
+      fpsInteract: () => boolean;
+      fpsOpenLab: (open: boolean) => void;
+      fpsBuildLab: () => boolean;
+      fpsSupplyLab: () => boolean;
+      fpsSellLabBatches: () => number;
+      fpsAdvanceDayTime: (secs: number) => void;
     };
     const api: Api = {
       get: () => {
@@ -6607,6 +6689,43 @@ export default function CowboyJohnsCropDefense() {
         const s = sim.current; if (!s) return;
         step(s, dt);
         if (s.fpsMode) stepFpsFrame(s, dt);
+        bump();
+      },
+      fpsGetWorldLife: () => {
+        const s = sim.current;
+        if (!s) return null;
+        const wl = s.fps.worldLife;
+        return {
+          day: wl.day, dayTime: wl.dayTime, minerals: wl.minerals, preciousOres: wl.preciousOres, herbs: wl.herbs,
+          restored: { ...wl.restored }, lab: { ...wl.lab },
+          inMine: wl.inMine, nearLab: wl.nearLab, nearDwarf: wl.nearDwarf,
+          nearby: wl.nearby ? { ...wl.nearby } : null,
+          fencesRepaired: wl.fences.filter((f) => f.repaired).length,
+          fences: wl.fences.map((f) => ({ id: f.id, x: f.x, z: f.z, repaired: f.repaired })),
+          herbsPatches: wl.herbsPatches.map((h) => ({ id: h.id, x: h.x, z: h.z, ready: h.ready })),
+          chorePos: { ...wl.chorePos }, choresDone: wl.choresDone,
+          ores: wl.ores.map((o) => ({ id: o.id, kind: o.kind, oreName: o.oreName, x: o.x, z: o.z, hp: o.hp })),
+          caveMonsters: wl.caveMonsters.map((m) => ({ id: m.id, kind: m.kind, name: m.name, x: m.x, z: m.z, hp: m.hp, maxHp: m.maxHp })),
+          totalPassiveEarned: wl.totalPassiveEarned, totalOreSold: wl.totalOreSold, totalBatchesSold: wl.totalBatchesSold,
+        };
+      },
+      fpsInteract: () => fpsInteractNow(),
+      fpsOpenLab: (open: boolean) => { setFpsLabOpen(open); bump(); },
+      fpsBuildLab: () => fpsBuildOrUpgradeLabNow(),
+      fpsSupplyLab: () => fpsSupplyLabNow(),
+      fpsSellLabBatches: () => fpsSellLabBatchesNow(),
+      fpsAdvanceDayTime: (secs: number) => {
+        const s = sim.current; if (!s) return;
+        let rem = Math.max(0, secs);
+        while (rem > 0) {
+          const d = Math.min(2.0, rem);
+          stepWorldLife(s.fps.worldLife, s.fps.player, d, {
+            addCash: (n) => { s.cash += n; },
+            onHint: (txt) => { s.fps.hintText = txt; s.fps.hintT = 3.0; },
+            damagePlayer: () => {},
+          });
+          rem -= d;
+        }
         bump();
       },
       setWave: (n: number) => { const s = sim.current; if (!s) return; s.planting = false; s.placingCrop = null; s.wave = Math.max(1, n | 0); s.waving = false; s.enemies = []; s.spawnQ = []; s.blessOffer = null; s.mutOffer = null; applyStoryAfterWave(s); bump(); },
@@ -7181,15 +7300,22 @@ export default function CowboyJohnsCropDefense() {
         const perks = getCombinedStrainPerks(s?.strain ?? null, s?.mut ?? null);
         const disc = perks.towerDiscount;
         const unlocked = towersFor(s?.strain ?? null, s?.mut ?? null);
-        const towerOptions: FpsTowerOption[] = unlocked.map((d) => ({
-          id: d.id,
-          name: d.name,
-          short: d.short,
-          cost: Math.round(d.cost * (1 - disc)),
-          role: d.role,
-          color: d.color,
-          free: !!s && isFreeStarter(s, d.id),
-        }));
+        const towerOptions: FpsTowerOption[] = unlocked.map((d) => {
+          const st0 = statsFor(d.id, 0, 0);
+          return {
+            id: d.id,
+            name: d.name,
+            short: d.short,
+            cost: Math.round(d.cost * (1 - disc)),
+            role: d.role,
+            color: d.color,
+            free: !!s && isFreeStarter(s, d.id),
+            desc: d.role + " — Upgrades: " + d.paths[0][0].name + " / " + d.paths[1][0].name,
+            dmg: Math.round(st0.dmg),
+            range: Math.round(st0.range),
+            rate: Number(st0.rof.toFixed(1)),
+          };
+        });
         const toPlacedInfo = (tw: Tower): FpsPlacedTowerInfo => {
           const def = TDEF[tw.kind];
           const nA = tw.a < 4 ? def.paths[0][tw.a] : null;
@@ -7214,7 +7340,7 @@ export default function CowboyJohnsCropDefense() {
               data-testid="fps-canvas"
               style={{ width: "100%", height: "100%", display: "block", touchAction: "none" }}
               onPointerDown={(e) => {
-                if (fpsShopOpen || fpsLookOpen || fpsInspectId !== null) return;
+                if (fpsShopOpen || fpsLabOpen || fpsBuildMenuOpen || fpsLookOpen || fpsInspectId !== null) return;
                 if (e.pointerType === "mouse" && e.button === 0) {
                   if (document.pointerLockElement === e.currentTarget) {
                     fpsInputRef.current.mouseShoot = true;
@@ -7336,6 +7462,15 @@ export default function CowboyJohnsCropDefense() {
                 onTouchFire={(f) => { fpsInputRef.current.touchFire = f; }}
                 onTouchJump={() => { fpsInputRef.current.jumpQueued = true; }}
                 onTouchMelee={() => { fpsInputRef.current.meleeQueued = true; }}
+                worldLife={s.fps.worldLife}
+                labOpen={fpsLabOpen}
+                onSetLabOpen={setFpsLabOpen}
+                buildMenuOpen={fpsBuildMenuOpen}
+                onSetBuildMenuOpen={setFpsBuildMenuOpen}
+                onInteract={fpsInteractNow}
+                onBuildOrUpgradeLab={fpsBuildOrUpgradeLabNow}
+                onSupplyLab={fpsSupplyLabNow}
+                onSellLabBatches={fpsSellLabBatchesNow}
               />
             )}
             {blessCard}

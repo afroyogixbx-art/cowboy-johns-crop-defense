@@ -16,6 +16,7 @@ import {
 } from "./fpsEngine";
 import type { FpsSimEnemy, FpsSimTower, FpsState } from "./fpsEngine";
 import { FPS_POWERUP_DEFS } from "./fpsTypes";
+import { FpsWorldLifeVisuals } from "./fpsWorldLifeRenderer";
 import type { FpsWeaponId } from "./fpsTypes";
 import { animatePestModel, buildPestModel, disposePestModel } from "./fpsPestModels";
 import type { PestModelRig } from "./fpsPestModels";
@@ -144,6 +145,9 @@ export class FpsWorldRenderer {
   private projGroup: THREE.Group;
   private fxGroup: THREE.Group;
   private dmgSprites: THREE.Sprite[] = [];
+  private sunLight!: THREE.DirectionalLight;
+  private hemiLight!: THREE.HemisphereLight;
+  private worldLifeVis!: FpsWorldLifeVisuals;
 
   private webglOk = false;
   private canvas: HTMLCanvasElement;
@@ -171,8 +175,10 @@ export class FpsWorldRenderer {
 
     // Lights
     const hemi = new THREE.HemisphereLight("#e8f4ff", "#4a6b30", 0.95);
+    this.hemiLight = hemi;
     this.scene.add(hemi);
     const sun = new THREE.DirectionalLight("#fff3d4", 1.25);
+    this.sunLight = sun;
     sun.position.set(28, 42, 18);
     this.scene.add(sun);
     const rim = new THREE.DirectionalLight("#90b4d8", 0.52);
@@ -182,6 +188,7 @@ export class FpsWorldRenderer {
     this.buildFarmEnvironment();
     this.buildWalkInShopBarn();
     this.buildBugBurrows();
+    this.worldLifeVis = new FpsWorldLifeVisuals(this.scene);
 
     // Hemp plant + mutation sprout
     this.plantGroup = this.buildHempPlant(1.0, "#4ea836");
@@ -1319,6 +1326,7 @@ export class FpsWorldRenderer {
       sp.visible = true;
     }
 
+    this.worldLifeVis.update(inp.fps.worldLife, inp.time, this.scene, this.sunLight, this.hemiLight);
     this.renderer.render(this.scene, this.camera);
   }
 
